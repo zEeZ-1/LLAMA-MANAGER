@@ -1,0 +1,50 @@
+{
+  "release": "myllama_v4",
+  "release_date": "2026-11-28",
+  "platform": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2",
+  "source_base": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
+  "controller_build": "unified-prefill/final-build",
+  "default": {
+    "mode": "rolling",
+    "H": 4,
+    "Q": 2,
+    "P": 7,
+    "W": 8,
+    "context": 16640,
+    "batch": 16384,
+    "ubatch": 1024,
+    "spec_type": "none",
+    "kv": "q8_0",
+    "model_layers": [
+      12,
+      14,
+      14
+    ],
+    "rpc_buffer_max_mib": 512
+  },
+  "model_bundled": false,
+  "worker_lineage": "myllama_v3",
+  "profile": "profiles/default.profile",
+  "frozen_controller": {
+    "libggml-base.so.1": "9171eaaf866deb13c5be9ff656a15600aa1a830bbbb440e6929a59696c0e5aa0",
+    "libllama.so.1": "f15a221381842a17a9e838c238d63c496c58b331007b84f693a0fcac564d8831"
+  },
+  "symlinks": {
+    "bin/libggml-base.so": "libggml-base.so.1",
+    "bin/libggml-base.so.1": "libggml-base.so.1.0.0",
+    "bin/libggml-cpu.so": "libggml-cpu.so.1",
+    "bin/libggml-cpu.so.1": "libggml-cpu.so.1.0.0",
+    "bin/libggml-cuda.so": "libggml-cuda.so.1",
+    "bin/libggml-cuda.so.1": "libggml-cuda.so.1.0.0",
+    "bin/libggml-rpc.so": "libggml-rpc.so.1",
+    "bin/libggml-rpc.so.1": "libggml-rpc.so.1.0.0",
+    "bin/libggml.so": "libggml.so.1",
+    "bin/libggml.so.1": "libggml.so.1.0.0",
+    "bin/libllama-common.so": "libllama-common.so.1",
+    "bin/libllama-common.so.1": "libllama-common.so.1.0.0",
+    "bin/libllama.so": "libllama.so.1",
+    "bin/libllama.so.1": "libllama.so.1.0.0",
+    "bin/libmtmd.so": "libmtmd.so.1",
+    "bin/libmtmd.so.1": "libmtmd.so.1.0.0"
+  }
+}

@@ -1,0 +1,125 @@
+{
+  "seconds": {
+    "oldwindow": 4.81942374479698,
+    "oldroll": 5.068453462765811,
+    "window": 4.880359749700343,
+    "rolling": 4.796506883120716
+  },
+  "first_dispatch_lead_ms": {
+    "rolling": 59.7555,
+    "window": -0.067
+  },
+  "terminal_fences": {
+    "rolling": [
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ]
+    ],
+    "window": [
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ],
+      [
+        5
+      ]
+    ]
+  },
+  "max_ready": {
+    "rolling": 1,
+    "window": 5
+  },
+  "max_owned": {
+    "rolling": 5,
+    "window": 5
+  },
+  "parity_sha256": {
+    "4096": "52fca860e757f4ca00c1e28f5d3fad042ff59ff3114bf3480d9244e2e7e44194",
+    "8193": "7e622c5776a68971fea2cc9bcee006633c9976b124cf9f2d718a5dcfec6aafc4",
+    "3073": "bb587ed6000ae337992e84332ea8ecb8313564dbd2eb056fddeaa9d4f3ef181f",
+    "9473": "56b7f97545eeff55f61747b11090a9008ee8cd0c8096f092ea7d7529204ca273"
+  },
+  "mixed_sha256": "fa6a691775df61b4c000f0caef3e4d4c363c28f301a4d7840a657e7715db9d1d",
+  "http": [
+    {
+      "n": 4096,
+      "mode": "unified",
+      "case": "tarfile4096",
+      "trial": 1,
+      "input_tokens": 4096,
+      "output_tokens": 2,
+      "ttft_s": 4.973018207994755,
+      "wall_s": 5.171089984010905,
+      "first_event_tokens": 1,
+      "decode_tps": 5.245646491014164,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 4096,
+        "prompt_ms": 4961.866,
+        "prompt_per_token_ms": 1.21139306640625,
+        "prompt_per_second": 825.4958920696367,
+        "predicted_n": 2,
+        "predicted_ms": 196.471,
+        "predicted_per_token_ms": 196.471,
+        "predicted_per_second": 5.089809692015615
+      },
+      "ids": [
+        198,
+        309
+      ]
+    },
+    {
+      "n": 9473,
+      "mode": "unified",
+      "case": "tarfile9473",
+      "trial": 1,
+      "input_tokens": 9473,
+      "output_tokens": 2,
+      "ttft_s": 9.548546272038948,
+      "wall_s": 9.69848937599454,
+      "first_event_tokens": 1,
+      "decode_tps": 6.857559170378948,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 9473,
+        "prompt_ms": 9537.216,
+        "prompt_per_token_ms": 1.0067788451388155,
+        "prompt_per_second": 993.2667981935189,
+        "predicted_n": 2,
+        "predicted_ms": 146.604,
+        "predicted_per_token_ms": 146.604,
+        "predicted_per_second": 6.821096286595181
+      },
+      "ids": [
+        33694,
+        487
+      ]
+    }
+  ]
+}

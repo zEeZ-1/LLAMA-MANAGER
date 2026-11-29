@@ -30,3 +30,11 @@ python3 myllama/package_release.py myllama/releases/myllama_v2 --verify-only
 - 本次没有重跑历史模型性能测试，也没有更改 AscNet 运行时选择或启动主控 / RPC 服务。
 
 复核：`python3 myllama/package_release.py myllama/releases/myllama_v3 --verify-only`。
+
+## myllama_v4 更新（2026-11-29）
+
+- 导入来源发布日为 2026-11-28 的 v4 快照，保留原运行包及其 SHA256；源码、说明、配置、历史记录和原生文件逐字节一致，共享库链接一致。
+- 48 项运行时校验通过；73 个归档条目的内容、路径、权限和链接均与导入目录一致。归档不包含模型权重，保留 `models/SHA256SUMS`。
+- 校验 `controller/` 两个冻结动态库与 manifest 的哈希一致，源码基线记录一致；确认 `bin/` 与 `kernels/` 和 v3 对应文件一致，兼容 worker 的来源可追溯。
+- 所有 shell 脚本通过 `bash -n`，Python 文件通过内存语法编译检查。默认滚动、整窗、自定义 profile 三组 dry-run 均正确生成启动命令，非法 Q / P 组合被拒绝；没有启动模型或 RPC。
+- 既有 7 项打包测试通过；文档本地链接及 Git 空白检查通过。简要架构说明位于 `V4_ARCHITECTURE.md`，没有新增性能实验或修改正在使用的后端。

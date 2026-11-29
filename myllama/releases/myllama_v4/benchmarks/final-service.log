@@ -1,0 +1,5 @@
+fault, retry and full logits OK rolling
+fault, retry and full logits OK window
+dispatcher failure and retry OK
+HTTP 4096 4.973018207994755
+HTTP 9473 9.548546272038948
