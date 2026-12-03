@@ -22,12 +22,12 @@ class ResourceManager:
                 "node_operation_busy", "节点管理任务正在执行，请稍后创建实例"
             ) from None
         try:
-            worker_ids = await self._validate(config, instance_id)
+            worker_ids = await self.validate_placement(config, instance_id)
             await self.store.reserve(worker_ids, instance_id)
         finally:
             self.remote.operations.release()
 
-    async def _validate(self, config, instance_id=None):
+    async def validate_placement(self, config, instance_id=None):
         placement = config.placement
         remote = self.remote
         worker_ids = list(
@@ -91,7 +91,7 @@ class ResourceManager:
         placement = config.placement
         remote = self.remote
         async with remote.operations:
-            worker_ids = await self._validate(config, instance_id)
+            worker_ids = await self.validate_placement(config, instance_id)
             claims = {c["worker_id"]: c for c in await self.store.claims()}
             if any(
                 wid not in claims

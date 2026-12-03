@@ -1,4 +1,4 @@
-/* v3.2: one persistent workspace, three independent panes. */
+/* v4: one persistent workspace, three independent panes. */
 body {
   overflow: hidden;
 }
@@ -1448,4 +1448,28 @@ body {
   .network-node:hover:not(:disabled) {
     transform: none;
   }
+}
+
+.create-inline fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.memory-recommendation {
+  margin: 14px 0;
+}
+.recommendation-result {
+  margin-top: 12px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+}
+.recommendation-result ul {
+  padding-left: 17px;
+}
+.recommendation-result li {
+  margin: 6px 0;
+  overflow-wrap: anywhere;
 }

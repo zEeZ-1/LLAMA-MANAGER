@@ -37,8 +37,11 @@ class InstanceManager:
             self.locks[record["id"]] = asyncio.Lock()
             if record["status"] in ACTIVE:
                 adapter = self.adapters.get(record["runtime_type"])
-                if adapter and adapter.get_status(record):
-                    await adapter.stop(record)
+                if adapter:
+                    if adapter.get_status(record):
+                        await adapter.stop(record)
+                    else:
+                        await adapter.cleanup_exited(record)
                 await self._transition(
                     record,
                     "failed",
@@ -92,7 +95,11 @@ class InstanceManager:
             ):
                 raise HTTPException(409, "Active instance limit reached")
             try:
+                adapter = self.adapters[request.backend]
+                if reason := adapter.availability():
+                    raise ValueError(reason)
                 model = self.catalog.get_model(request.model_id, request.config)
+                request.config = adapter.configure(request.config, model)
                 request.config.variant_id = model["variant_id"]
                 request.config.model_revision = model["revision"]
                 if (

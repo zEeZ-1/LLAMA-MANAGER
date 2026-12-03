@@ -110,7 +110,7 @@ function App() {
         >
           <BrandMark size={24} />
           <strong>AscNet</strong>
-          <span>v3.2</span>
+          <span>v4</span>
         </button>
         <button
           className="icon"

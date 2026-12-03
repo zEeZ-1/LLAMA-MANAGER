@@ -131,7 +131,17 @@ def read_metadata(path: Path, *, allow_split=False) -> dict:
                     }
                     or key.startswith("clip.")
                     or key.endswith(".embedding_length")
-                    or key.endswith(".context_length")
+                    or key.endswith(
+                        (
+                            ".context_length",
+                            ".block_count",
+                            ".attention.head_count",
+                            ".attention.head_count_kv",
+                            ".attention.key_length",
+                            ".attention.value_length",
+                            ".full_attention_interval",
+                        )
+                    )
                 )
             )
             v = value(kind, keep)

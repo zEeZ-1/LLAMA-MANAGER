@@ -100,6 +100,20 @@ export interface InstanceConfig {
   extra_options: Record<string, boolean>;
   placement?: { mode: "local" | "rpc"; devices: PlacementDevice[] };
 }
+export type InferenceBackend = "llama.cpp" | "myllama_v4";
+export interface InstanceRecommendation {
+  config: Pick<
+    InstanceConfig,
+    "context_size" | "parallel" | "n_gpu_layers" | "placement"
+  > | null;
+  memory: {
+    label: string;
+    available_bytes: number;
+    budget_bytes: number;
+    estimated_bytes: number;
+  }[];
+  message: string;
+}
 export type InstanceStatus =
   | "created"
   | "starting"

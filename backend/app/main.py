@@ -18,11 +18,14 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.staticfiles import StaticFiles
 from .core.config import ROOT, Settings, load_settings
 from .core.http_limits import RequestLimits
+from .core.errors import ManagerError
 from .core.lock import ManagerLock
 from .repositories.instances import InstanceRepository
 from .process.supervisor import ProcessSupervisor
 from .runtime.llama_cpp import LlamaCppAdapter
-from .schemas.instance import ChatRequest, CreateInstance
+from .runtime.myllama_v4 import MyLlamaV4Adapter
+from .services.instance_advice import recommend
+from .schemas.instance import ChatRequest, CreateInstance, RecommendInstance
 from .services.model_catalog import ModelCatalog
 from .services.instance_manager import InstanceManager
 from .services.node_manager import LocalNodeProvider
@@ -75,7 +78,10 @@ def create_app(settings: Settings | None = None):
                 await catalog.initialize()
                 providers = {"local": LocalNodeProvider()}
                 supervisor = ProcessSupervisor(cfg)
-                adapters = {"llama.cpp": LlamaCppAdapter(cfg, supervisor, client)}
+                adapters = {
+                    "llama.cpp": LlamaCppAdapter(cfg, supervisor, client),
+                    "myllama_v4": MyLlamaV4Adapter(cfg, supervisor, client),
+                }
                 resources = ResourceManager(remote, providers["local"])
                 app.state.resources = resources
                 manager = InstanceManager(
@@ -106,7 +112,7 @@ def create_app(settings: Settings | None = None):
                     lock.close()
 
     app = FastAPI(
-        title="AscNet", version="0.3.2", lifespan=lifespan
+        title="AscNet", version="0.4.0", lifespan=lifespan
     )
     app.add_middleware(
         RequestLimits,
@@ -135,7 +141,7 @@ def create_app(settings: Settings | None = None):
     async def health():
         return {
             "status": "ok",
-            "version": "0.3.2",
+            "version": "0.4.0",
             "managed_lifecycle": supervised(),
             "ssh_connections": len(app.state.remote.ssh.masters),
             "runtime_available": cfg.runtime.llama_cpp.server_binary.is_file(),
@@ -226,6 +232,39 @@ def create_app(settings: Settings | None = None):
             return app.state.catalog.public(app.state.catalog.get_package(model_id))
         except (ValueError, OSError) as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @app.get("/api/v1/backends")
+    async def backends():
+        options = []
+        for key, label in (("llama.cpp", "llama.cpp"), ("myllama_v4", "myllama v4")):
+            reason = app.state.manager.adapters[key].availability()
+            options.append(
+                {"id": key, "label": label, "available": reason is None, "reason": reason}
+            )
+        return {"backends": options, "default": cfg.runtime.default_backend}
+
+    @app.post("/api/v1/instances/recommend")
+    async def recommend_instance(body: RecommendInstance):
+        adapter = app.state.manager.adapters[body.backend]
+        try:
+            if reason := adapter.availability():
+                raise ValueError(reason)
+            model = app.state.catalog.get_model(body.model_id, body.config)
+            config = adapter.configure(body.config, model)
+            nodes = {"local": await app.state.providers["local"].get()}
+            if config.placement.mode == "rpc":
+                await app.state.resources.validate_placement(config)
+                for device in config.placement.devices:
+                    if device.worker_id:
+                        worker = app.state.remote.worker(device.worker_id)
+                        node_id = worker["node_id"]
+                        if node_id not in nodes:
+                            nodes[node_id] = await node_detail(node_id)
+            if body.backend == "myllama_v4" and len(nodes) != 3:
+                raise ValueError("myllama v4 需要两台不同的远端 RPC 节点")
+            return recommend(body.backend, config, model, nodes)
+        except (ValueError, OSError) as exc:
+            raise ManagerError("recommendation_unavailable", str(exc)) from exc
 
     @app.get("/api/v1/instances")
     async def instances(include_stopped: bool = False):

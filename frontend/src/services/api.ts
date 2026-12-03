@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { Instance, Model, Node } from "../types";
+import type { InferenceBackend, Instance, Model, Node } from "../types";
 
 export class HttpError extends Error {
   constructor(
@@ -33,6 +33,21 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   }
   return response.json();
 }
+export const useBackends = () =>
+  useQuery({
+    queryKey: ["backends"],
+    queryFn: () =>
+      api<{
+        backends: {
+          id: InferenceBackend;
+          label: string;
+          available: boolean;
+          reason: string | null;
+        }[];
+        default: InferenceBackend;
+      }>("/backends"),
+  });
+
 export const useNodes = (poll = true) =>
   useQuery({
     queryKey: ["nodes"],

@@ -47,7 +47,7 @@ export function ConversationList({ onClose }: { onClose: () => void }) {
         >
           <BrandMark size={30} />
           <span>AscNet</span>
-          <span className="version-tag">v3.2</span>
+          <span className="version-tag">v4</span>
         </button>
         <button
           className="icon pane-close"

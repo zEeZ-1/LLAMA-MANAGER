@@ -11,10 +11,22 @@ class LlamaCppAdapter(RuntimeAdapter):
         self.supervisor = supervisor
         self.client = client
 
+    @property
+    def binary(self):
+        return self.settings.runtime.llama_cpp.server_binary
+
+    def availability(self):
+        if not self.binary.is_file() or not os.access(self.binary, os.X_OK):
+            return "llama-server 未安装，请配置 LIM_LLAMA_SERVER"
+        return None
+
+    def configure(self, config, model):
+        return config
+
     def command(self, instance, model):
         cfg = instance["config"]
         cmd = [
-            str(self.settings.runtime.llama_cpp.server_binary),
+            str(self.binary),
             "-m",
             model["path"],
             "--host",

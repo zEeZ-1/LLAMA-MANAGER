@@ -137,7 +137,10 @@ export function InstancePanel({ onClose }: { onClose: () => void }) {
                 <Status instance={i} />
               </div>
               <p className="managed-instance-model">
-                {i.model_name}
+                {i.model_name} ·{" "}
+                {i.runtime_type === "myllama_v4"
+                  ? "myllama v4"
+                  : i.runtime_type}
                 <span>{i.capabilities?.image_input ? "图文" : "文本"}</span>
               </p>
               <div className="managed-instance-params">
@@ -148,7 +151,12 @@ export function InstancePanel({ onClose }: { onClose: () => void }) {
                   并发 <b>{i.config.parallel}</b>
                 </span>
                 <span>
-                  GPU <b>{i.config.n_gpu_layers} 层</b>
+                  GPU{" "}
+                  <b>
+                    {i.config.n_gpu_layers >= 99
+                      ? "全层"
+                      : `${i.config.n_gpu_layers} 层`}
+                  </b>
                 </span>
               </div>
               {!!i.runtime.placement?.device_names?.length && (
