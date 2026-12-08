@@ -14,9 +14,26 @@ BASE_COMMIT = "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab"
 
 
 class MyLlamaV4Adapter(LlamaCppAdapter):
+    label = "myllama v4"
+    max_context = MAX_CONTEXT
+    max_batch = BATCH
+    lookahead = 4
+    slots = 7
+    kernels = KERNELS
+    required_files = (
+        "controller/libllama.so.1",
+        "controller/libggml-base.so.1",
+        "bin/libggml-cuda.so.1",
+        "profiles/default.profile",
+    )
+
     @property
     def root(self):
         return self.settings.runtime.myllama_v4_root
+
+    @property
+    def cuda_lib_dir(self):
+        return self.settings.runtime.myllama_v4_cuda_lib_dir
 
     @property
     def binary(self):
@@ -24,29 +41,26 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
 
     def availability(self):
         if platform.system() != "Linux" or platform.machine() != "aarch64":
-            return "myllama v4 运行包需要 Linux aarch64 Jetson Orin"
+            return f"{self.label} 运行包需要 Linux aarch64 Jetson Orin"
         files = [
             self.binary,
-            self.root / "controller/libllama.so.1",
-            self.root / "controller/libggml-base.so.1",
-            self.root / "bin/libggml-cuda.so.1",
-            self.root / "profiles/default.profile",
-            *(self.root / "kernels" / name for name in KERNELS),
+            *(self.root / name for name in self.required_files),
+            *(self.root / "kernels" / name for name in self.kernels),
         ]
         if not all(file.is_file() for file in files) or not os.access(
             self.binary, os.X_OK
         ):
-            return "myllama v4 运行包缺失，请解压到配置的运行时目录"
-        if not self.settings.runtime.myllama_v4_cuda_lib_dir.is_dir():
-            return "myllama v4 需要 CUDA 13.2 运行库"
+            return f"{self.label} 运行包缺失，请解压到配置的运行时目录"
+        if not self.cuda_lib_dir.is_dir():
+            return f"{self.label} 需要 CUDA 13.2 运行库"
         if self.settings.rpc.expected_commit != BASE_COMMIT:
-            return "myllama v4 需要同一上游基线的 RPC worker"
+            return f"{self.label} 需要同一上游基线的 RPC worker"
         return None
 
     def configure(self, config, model):
         devices = config.placement.devices
         if model.get("architecture") != "qwen35moe" or config.modality != "text":
-            raise ValueError("myllama v4 发布配置支持 Qwen3.5 MoE 文本推理")
+            raise ValueError(f"{self.label} 发布配置支持 Qwen3.5 MoE 文本推理")
         if (
             config.placement.mode != "rpc"
             or len(devices) != 3
@@ -57,17 +71,19 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             or devices[0].worker_id == devices[2].worker_id
         ):
             raise ValueError(
-                "myllama v4 需要按「远端 RPC、本机 CUDA、远端 RPC」顺序选择三个设备"
+                f"{self.label} 需要按「远端 RPC、本机 CUDA、远端 RPC」顺序选择三个设备"
             )
-        if not MIN_CONTEXT <= config.context_size <= MAX_CONTEXT:
-            raise ValueError("myllama v4 总上下文须为 1024 至 16640")
+        if not MIN_CONTEXT <= config.context_size <= self.max_context:
+            raise ValueError(
+                f"{self.label} 总上下文须为 {MIN_CONTEXT} 至 {self.max_context}"
+            )
         # llama.cpp pads each slot to 256 tokens. Keep the configured total
         # equal to the effective context checked by the rolling profile.
         if config.context_size % (CONTEXT_STEP * config.parallel):
-            raise ValueError("myllama v4 总上下文须为 256 × 并行 slot 数的倍数")
+            raise ValueError(f"{self.label} 总上下文须为 256 × 并行 slot 数的倍数")
         return config.model_copy(
             update={
-                "batch_size": min(BATCH, config.context_size),
+                "batch_size": min(self.max_batch, config.context_size),
                 "ubatch_size": UBATCH,
                 "threads": 4,
                 "n_gpu_layers": 999,
@@ -126,16 +142,18 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
                     (
                         self.root / "controller",
                         self.root / "bin",
-                        self.settings.runtime.myllama_v4_cuda_lib_dir,
+                        self.cuda_lib_dir,
                     ),
                 )
             ),
-            LD_PRELOAD=":".join(str(self.root / "kernels" / name) for name in KERNELS),
+            LD_PRELOAD=":".join(
+                str(self.root / "kernels" / name) for name in self.kernels
+            ),
             MYLLAMA_ROLL_PROFILE=str(profile),
-            MYLLAMA_ROLL_H="4",
+            MYLLAMA_ROLL_H=str(self.lookahead),
             MYLLAMA_ROLL_Q="2",
             MYLLAMA_UNIFIED_MODE="rolling",
-            MYLLAMA_UNIFIED_P="7",
+            MYLLAMA_UNIFIED_P=str(self.slots),
             GGML_RPC_BUFFER_MAX_MIB="512",
             MOE_MMQ_IQ3_GATE_J="32",
         )
@@ -159,7 +177,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             )
         ):
             raise ValueError(
-                "myllama v4 需要两台单 GPU RPC worker 及控制机 CUDA0，且 RPC 版本须匹配"
+                f"{self.label} 需要两台单 GPU RPC worker 及控制机 CUDA0，且 RPC 版本须匹配"
             )
         cfg = instance["config"]
         template = (self.root / "profiles/default.profile").read_text()
@@ -169,7 +187,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             != ["rolling-v1", str(UBATCH), str(WINDOW), str(MAX_CONTEXT), str(BATCH)]
             or not separator
         ):
-            raise ValueError("myllama v4 默认 profile 与发布配置不匹配")
+            raise ValueError(f"{self.label} 默认 profile 与发布配置不匹配")
         profile = self.profile_path(instance["id"])
         profile.parent.mkdir(parents=True, exist_ok=True)
         try:

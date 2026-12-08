@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.app.runtime.myllama_v4 import BASE_COMMIT, MyLlamaV4Adapter
+from backend.app.runtime.myllama_v5 import MyLlamaV5Adapter
 from backend.app.schemas.instance import InstanceConfig
 from backend.app.services.instance_advice import recommend
 
@@ -23,18 +24,22 @@ def v4_placement():
 @pytest.mark.parametrize(
     ("parallel", "context_size"), [(1, 4096), (2, 4096), (3, 4608)]
 )
+@pytest.mark.parametrize("adapter_type", [MyLlamaV4Adapter, MyLlamaV5Adapter])
 @pytest.mark.asyncio
-async def test_v4_launch_uses_frozen_defaults_and_matching_profile(
-    tmp_path, monkeypatch, parallel, context_size
+async def test_myllama_launch_uses_frozen_defaults_and_matching_profile(
+    tmp_path, monkeypatch, parallel, context_size, adapter_type
 ):
     root = tmp_path / "release"
     (root / "profiles").mkdir(parents=True)
     template = root / "profiles/default.profile"
     template.write_text("rolling-v1 1024 8 16640 16384\ncalibration\n")
+    (root / "profiles/mmq-tile-c.conf").write_text("fixture-tile-policy\n")
     settings = SimpleNamespace(
         runtime=SimpleNamespace(
             myllama_v4_root=root,
             myllama_v4_cuda_lib_dir=tmp_path / "cuda",
+            myllama_v5_root=root,
+            myllama_v5_cuda_lib_dir=tmp_path / "cuda",
         ),
         storage=SimpleNamespace(logs=tmp_path / "logs"),
         instances=SimpleNamespace(host="127.0.0.1"),
@@ -49,7 +54,7 @@ async def test_v4_launch_uses_frozen_defaults_and_matching_profile(
     async def reap(instance_id):
         return 0
 
-    adapter = MyLlamaV4Adapter(settings, SimpleNamespace(spawn=spawn, reap=reap), None)
+    adapter = adapter_type(settings, SimpleNamespace(spawn=spawn, reap=reap), None)
     monkeypatch.setattr(adapter, "availability", lambda: None)
     monkeypatch.setenv("MYLLAMA_ROLL_H", "8")
     monkeypatch.setenv("MYLLAMA_V4_REPLAY", "256,256")
@@ -93,8 +98,19 @@ async def test_v4_launch_uses_frozen_defaults_and_matching_profile(
     }.items():
         assert argv[argv.index(flag) + 1] == value
     env = spawned["env"]
-    assert env["MYLLAMA_ROLL_H"] == "4"
-    assert env["MYLLAMA_UNIFIED_P"] == "7"
+    if adapter_type is MyLlamaV5Adapter:
+        assert env["MYLLAMA_ROLL_H"] == "16"
+        assert env["MYLLAMA_UNIFIED_P"] == "6"
+        assert env["HQPC_TIMING_MODE"] == "observed"
+        assert env["MYLLAMA_B2_COST"] == str(root / "profiles/m1-robust.cost")
+        assert env["PHASE3_TILE_POLICY"] == "fixture-tile-policy"
+        assert env["LD_PRELOAD"].split(":")[0].endswith("/mmq-policy-c.so")
+        assert env["MYLLAMA_RPC_MASK_STAGING_MIB"] == "4"
+        larger = config.model_copy(update={"context_size": 32768, "parallel": 2})
+        assert adapter.configure(larger, model).batch_size == 32768
+    else:
+        assert env["MYLLAMA_ROLL_H"] == "4"
+        assert env["MYLLAMA_UNIFIED_P"] == "7"
     assert env["LD_LIBRARY_PATH"].split(":")[0] == str(root / "controller")
     assert "MYLLAMA_V4_REPLAY" not in env and "LLAMA_ARG_CTX_SIZE" not in env
     profile = adapter.profile_path(instance["id"])
@@ -150,7 +166,11 @@ def test_recommendation_counts_shared_memory_once_and_handles_shortfall():
 def test_backend_choices_and_qwen35moe_text_catalog(client, cfg):
     options = client.get("/api/v1/backends").json()
     assert options["default"] == "llama.cpp"
-    assert {item["id"] for item in options["backends"]} == {"llama.cpp", "myllama_v4"}
+    assert {item["id"] for item in options["backends"]} == {
+        "llama.cpp",
+        "myllama_v4",
+        "myllama_v5",
+    }
     gguf(
         cfg.models.directories[0] / "qwen35moe" / "model.gguf",
         metadata={"general.architecture": "qwen35moe"},

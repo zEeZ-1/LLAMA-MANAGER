@@ -1,0 +1,147 @@
+--- frozen/b2-rolling-plan.h
++++ phase8/b2-rolling-plan.h
+@@ -90,7 +90,7 @@
+ 
+ 
+     bool load(const char * file,uint32_t n,uint32_t reserve,uint32_t slots,uint32_t ctx,uint32_t batch,uint32_t owned_limit=0) {
+-        if (!file || slots<3 || slots>8 || horizon<1 || horizon>8 || water==0 ||
++        if (!file || slots<3 || slots>8 || horizon<1 || horizon>16 || water==0 ||
+             (owned_limit ? (owned_limit<2 || owned_limit>slots || water>owned_limit) : water>=slots-1)) {return false;}
+         std::ifstream in(file);
+         std::string header;
+--- frozen/phase5-width.h
++++ phase8/phase5-width.h
+@@ -88,6 +88,35 @@
+         }
+     }
+ 
++    unsigned width(unsigned hist, unsigned limit, unsigned ctx) const {
++        unsigned c;
++    c=base;
++    if (hist) {
++        bool history=mode=="dcpp" && fitted;
++        auto v=history?online:init;
++        const double x=hist/1024., initial=base/1024.;
++        const double goal=target>0 ? target : init[0]*initial*initial+init[1]*initial;
++        const double b=(history?1.:2.)*v[0]*x+v[1];
++        const double delta=goal-(history?v[2]:0);
++        const double disc=b*b+4*v[0]*delta;
++        const bool curvature=mode=="dck" ? v[0]>0 : v[0]!=0;
++        if (delta>0 && disc>=0 && b+std::sqrt(disc)>0 && curvature) {
++            const double raw=2048*delta/(b+std::sqrt(disc));
++            const double adjusted=base+smooth*(raw-base);
++            c=unsigned(std::max(adjusted,double(mode=="dck"?base/4:floor)));
++            if (mode=="dck") {
++                c=std::max(64u,c/64*64);
++                if (ctx>hist+100) c=std::min(c,(ctx-hist-100)/64*64);
++                if (!c) c=base;
++            } else {
++                c=(c+63)/64*64;
++            }
++        }
++    }
++    if (mode=="dcpp") c=std::min(c,base);
++        return std::min(c,limit);
++    }
++
+     unsigned next(llama_rolling_plan & roll, ggml_rolling_session * stream, unsigned p,
+                   const ggml_rolling_snapshot & state, unsigned ctx) {
+         unsigned c = 0;
+@@ -115,30 +144,7 @@
+             c=count ? even_rows+unsigned(roll.committed.size()<extra_rows) : base;
+         } else if (mode=="dck" || mode=="dcpp") {
+             observe(stream,roll);
+-            c=base;
+-            if (hist) {
+-                bool history=mode=="dcpp" && fitted;
+-                auto v=history?online:init;
+-                const double x=hist/1024., initial=base/1024.;
+-                const double goal=target>0 ? target : init[0]*initial*initial+init[1]*initial;
+-                const double b=(history?1.:2.)*v[0]*x+v[1];
+-                const double delta=goal-(history?v[2]:0);
+-                const double disc=b*b+4*v[0]*delta;
+-                const bool curvature=mode=="dck" ? v[0]>0 : v[0]!=0;
+-                if (delta>0 && disc>=0 && b+std::sqrt(disc)>0 && curvature) {
+-                    const double raw=2048*delta/(b+std::sqrt(disc));
+-                    const double adjusted=base+smooth*(raw-base);
+-                    c=unsigned(std::max(adjusted,double(mode=="dck"?base/4:floor)));
+-                    if (mode=="dck") {
+-                        c=std::max(64u,c/64*64);
+-                        if (ctx>hist+100) c=std::min(c,(ctx-hist-100)/64*64);
+-                        if (!c) c=base;
+-                    } else {
+-                        c=(c+63)/64*64;
+-                    }
+-                }
+-            }
+-            if (mode=="dcpp") c=std::min(c,base);
++            c=width(hist,limit,ctx);
+         } else {
+             c=base;
+         }
+--- frozen/llama-context.cpp
++++ phase8/llama-context.cpp
+@@ -10,7 +10,8 @@
+ #pragma weak hqpc_observe
+ extern "C" void dq_planned(ggml_rolling_session *,unsigned,unsigned,unsigned,double,int64_t,int64_t);
+ extern "C" void dq_prepared(ggml_rolling_session *,int64_t,int64_t);
+-#include "/home/nvidia/llama-deploy/profiling/moe-dual-granularity-phase5/policy.h"
++#include "phase5-width.h"
++#include "../src/multi_fref.hpp"
+ #include "llama-prefill-executor-policy.h"
+ #if defined(MYLLAMA_LEGACY_GGML_ABI)
+ #pragma weak ggml_backend_sched_alloc_retired
+@@ -2350,6 +2351,7 @@
+     }
+ #endif
+     phase5_policy phase5;
++    phase8::config multi_ref;
+ 
+     phase5.init_from_env();
+     const char * hqpc_time_mode=getenv("HQPC_TIMING_MODE");
+@@ -2367,7 +2369,31 @@
+                 roll.water=q;
+             }
+         }
+-        const unsigned c=replay_c ? replay_c : phase5.next(roll,stream.get(),p,roll_state,cparams.n_ctx);
++        unsigned c=replay_c;
++        if (!c && multi_ref.enabled) {
++            multi_ref.predictor.observe(stream.get(),roll);
++            // The predictor is read-only after taking this real observation.
++            const auto tau=ggml_time_us();
++            const auto calendar=roll.backlog(roll_state,tau);
++            if (std::getenv("HQPC_PHASE8_ROOT_TRACE") ||
++                (std::getenv("GGML_PIPELINE_TRACE") && !std::getenv("P7_TRACE"))) {
++                phase8::trace_state(roll,roll_state,multi_ref.predictor,tau,p);
++            }
++            phase8::planner dp(roll,multi_ref.predictor,cparams.n_ctx,multi_ref.reference,multi_ref.beam);
++            const auto choice=dp.search(p,calendar,roll.horizon);
++            c=choice.best.cuts[0];
++            const auto b=ggml_time_us();
++            LLAMA_LOG_INFO("phase5 plan mode=hq block=%zu p=%u c=%u us=%" PRId64 " fit=%u seen=%zu a=%.5f b=%.5f d=%.5f\n",
++                roll.committed.size(),p,c,b-a,multi_ref.predictor.fitted,multi_ref.predictor.samples.size(),
++                multi_ref.predictor.online[0],multi_ref.predictor.online[1],multi_ref.predictor.online[2]);
++            if (std::getenv("HQPC_PHASE8_TRACE") || std::getenv("GGML_PIPELINE_TRACE")) {
++                const auto record=phase8::json(choice);
++                fprintf(stderr,"phase8-plan p=%u c=%u H=%u beam=%u tau=%lld model_fit=%u %s\n",
++                    p,c,roll.horizon,multi_ref.beam,(long long)tau,multi_ref.predictor.fitted,record.c_str());
++            }
++        } else if (!c) {
++            c=phase5.next(roll,stream.get(),p,roll_state,cparams.n_ctx);
++        }
+         const auto b=ggml_time_us();
+         if (trace_p7 && !replay_c) {
+             clock_gettime(CLOCK_THREAD_CPUTIME_ID,&end_cpu);
+@@ -2435,6 +2461,12 @@
+             roll.control=roll.sample && getenv("MYLLAMA_ROLL_CONTROL")!=nullptr;
+             if (!roll.load(rolling_file,n_tokens_all,cparams.n_ubatch,rpc_prefill_window,cparams.n_ctx,cparams.n_batch,unified ? arena_count : 0)) {
+                 LLAMA_LOG_ERROR("%s: invalid rolling profile or queue parameters\n",__func__);
++                return -1;
++            }
++            multi_ref.load(std::getenv("MYLLAMA_B2_COST"));
++            if (multi_ref.enabled && (!roll.observed_calendar || !roll.retrained || roll.water!=2 ||
++                (roll.horizon>4 && !multi_ref.beam) || roll.value_cfg.enabled || roll.control || roll.sample)) {
++                LLAMA_LOG_ERROR("%s: Phase 8 profile requires frozen Observed DP, Q2 and bounded deep search\n",__func__);
+                 return -1;
+             }
+             const char * policy_file = getenv("MYLLAMA_ROLL_EXEC_POLICY");

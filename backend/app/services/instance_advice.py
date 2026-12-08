@@ -4,6 +4,7 @@ import math
 from pathlib import Path
 
 from ..runtime.myllama_v4 import MAX_CONTEXT, MIN_CONTEXT
+from ..runtime.myllama_v5 import V5_MAX_CONTEXT
 
 MIB = 1024**2
 
@@ -35,6 +36,8 @@ def cache_bytes_per_token(metadata, cache_k, cache_v):
 
 def recommend(backend, config, model, nodes):
     memory = {}
+    max_context = {"myllama_v4": MAX_CONTEXT, "myllama_v5": V5_MAX_CONTEXT}.get(backend)
+    context_limit = max_context or 8192
 
     def budget(node, device=None):
         if node.get("telemetry_stale") or node.get("status") == "offline":
@@ -97,7 +100,7 @@ def recommend(backend, config, model, nodes):
     else:
         pools.append(host)
 
-    workspace = (384 if backend == "myllama_v4" else 256) * MIB
+    workspace = (384 if max_context is not None else 256) * MIB
     for pool in pools:
         memory[pool]["fixed_bytes"] += workspace
 
@@ -107,7 +110,7 @@ def recommend(backend, config, model, nodes):
         metadata, config.cache_type_k, config.cache_type_v
     )
     train = positive(metadata.get(f"{model['architecture']}.context_length"), 4096)
-    minimum = MIN_CONTEXT if backend == "myllama_v4" else 256
+    minimum = MIN_CONTEXT if max_context is not None else 256
     if model.get("projector_path"):
         minimum = max(minimum, math.ceil((config.image_max_tokens + 256) / 256) * 256)
     capacities = {
@@ -122,10 +125,11 @@ def recommend(backend, config, model, nodes):
     parallel = config.parallel
     while (
         parallel > 1
-        and min(affordable, 8192, train * parallel) < max(minimum, 1024) * parallel
+        and min(affordable, context_limit, train * parallel)
+        < max(minimum, 1024) * parallel
     ):
         parallel -= 1
-    maximum = min(train * parallel, MAX_CONTEXT if backend == "myllama_v4" else 8192)
+    maximum = min(train * parallel, context_limit)
     step = 256 * parallel
     context = min(maximum, affordable) // step * step
     fits = (

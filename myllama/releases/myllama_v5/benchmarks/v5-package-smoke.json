@@ -1,0 +1,34 @@
+{
+  "desktop_suspended": false,
+  "success": false,
+  "workers": [
+    "192.168.50.12",
+    "192.168.50.11"
+  ],
+  "error": "Controller not ready, returncode=1",
+  "desktop_and_ports_after": {
+    "192.168.50.13": "active",
+    "192.168.50.12": "active",
+    "192.168.50.11": "active"
+  },
+  "launcher": {
+    "h": 16,
+    "p": 6,
+    "q": 2,
+    "beam": 8,
+    "reserve": 1024,
+    "m1_sha256": "16c35ea09ce6bdddc406aa2badf0a70299961eec070c6a537846250cda519935"
+  },
+  "offline_replay": {
+    "states": 12,
+    "source": "Phase 8 observed Q2 snapshots whose live slots fit P6; capacity changed in the simulator only",
+    "checked": "Min timeline, valid first action, incumbent score monotonicity"
+  },
+  "hardware_failure": {
+    "node": "192.168.50.13",
+    "controller_log": "libnvrm_gpu.so: NvRmGpuLibOpen failed, error=4\n0.00.036.614 E ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device is detected\nerror while handling argument \"--device\": invalid device: CUDA0\n\nusage:\n-dev,  --device <dev1,dev2,..>          comma-separated list of devices to use for offloading (none = don't\n                                        offload)\n                                        use --list-devices to see a list of available devices\n                                        (env: LLAMA_ARG_DEVICE)\n\n\nto show complete usage, run with -h\n",
+    "cross_check": "v4 --list-devices and nvidia-smi also saw zero CUDA devices.",
+    "kernel_error": "nvgpu ga10b_bootstrap_hs_acr: ACR bootstrap failed",
+    "outstanding": "GPU Prefill and Decode under the v5 package"
+  }
+}

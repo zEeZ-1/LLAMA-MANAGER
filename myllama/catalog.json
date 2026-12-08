@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "latest": "myllama_v4",
+  "latest": "myllama_v5",
   "releases": [
     {
       "name": "myllama_v1",
@@ -83,6 +83,27 @@
         "sha256": "78fb78a13537f4a4c43787c99311d9cf6e82dab86d9be76b789bfc758c8a4910",
         "url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v4/myllama_v4-runtime.tar.gz",
         "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v4/myllama_v4-runtime.tar.gz.sha256",
+        "includes_model_weights": false
+      }
+    },
+    {
+      "name": "myllama_v5",
+      "date": "2026-12-08",
+      "llama_cpp_commit": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
+      "platform": {
+        "arch": "aarch64",
+        "sm": 87,
+        "cuda": "13.2",
+        "description": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2"
+      },
+      "directory": "releases/myllama_v5",
+      "github_release": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5",
+      "runtime": {
+        "filename": "myllama_v5-runtime.tar.gz",
+        "size_bytes": 65165558,
+        "sha256": "3b9e5676b6cbfdf63d0e7961847782ffb4a6421389cd196a551b92e91d6193bb",
+        "url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5/myllama_v5-runtime.tar.gz",
+        "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5/myllama_v5-runtime.tar.gz.sha256",
         "includes_model_weights": false
       }
     }

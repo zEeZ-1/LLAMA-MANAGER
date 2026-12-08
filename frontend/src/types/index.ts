@@ -100,7 +100,7 @@ export interface InstanceConfig {
   extra_options: Record<string, boolean>;
   placement?: { mode: "local" | "rpc"; devices: PlacementDevice[] };
 }
-export type InferenceBackend = "llama.cpp" | "myllama_v4";
+export type InferenceBackend = "llama.cpp" | "myllama_v4" | "myllama_v5";
 export interface InstanceRecommendation {
   config: Pick<
     InstanceConfig,

@@ -1,0 +1,23 @@
+[
+  {
+    "case": "long",
+    "count": 744960,
+    "bitwise": true,
+    "max_abs": 0.0,
+    "rms": 0.0
+  },
+  {
+    "case": "mixed",
+    "count": 993280,
+    "bitwise": true,
+    "max_abs": 0.0,
+    "rms": 0.0
+  },
+  {
+    "case": "mixed_raw",
+    "count": 993280,
+    "bitwise": true,
+    "max_abs": 0.0,
+    "rms": 0.0
+  }
+]

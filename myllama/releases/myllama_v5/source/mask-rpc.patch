@@ -1,0 +1,250 @@
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -129,6 +129,7 @@
+ // server feature flags in rpc_msg_hello_rsp::flags
+ enum rpc_dispatcher_flags : uint8_t {
+     RPC_DISPATCHER_FLAGS_MASK_ROWS = 1 << 1,
++    RPC_DISPATCHER_FLAGS_MASK_ROWS_BOUNDED = 1 << 2,
+     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
+ };
+ 
+@@ -535,6 +536,7 @@
+     void work();
+ 
+     bool supports_mask_rows() const { return flags & RPC_DISPATCHER_FLAGS_MASK_ROWS; }
++    bool supports_bounded_mask_rows() const { return flags & RPC_DISPATCHER_FLAGS_MASK_ROWS_BOUNDED; }
+     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+ 
+     ~rpc_dispatcher();
+@@ -868,8 +870,96 @@
+     return dispatcher.get_send_tensor_hash() && size > HASH_THRESHOLD && tensor->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+ }
+ 
++static constexpr uint8_t rpc_mask_rows = 2;
++enum class rpc_mask_mode_t { bounded, legacy, cap64, raw };
++
++static rpc_mask_mode_t rpc_mask_mode() {
++    static const auto mode = [] {
++        const char * value = std::getenv("PHASE3_MASK_MODE");
++        if (value && std::strcmp(value, "legacy") == 0) { return rpc_mask_mode_t::legacy; }
++        if (value && std::strcmp(value, "64") == 0) { return rpc_mask_mode_t::cap64; }
++        if (value && std::strcmp(value, "raw") == 0) { return rpc_mask_mode_t::raw; }
++        return rpc_mask_mode_t::bounded;
++    }();
++    return mode;
++}
++
++static bool rpc_bounded_mask_server() {
++    return rpc_mask_mode() == rpc_mask_mode_t::bounded || rpc_mask_mode() == rpc_mask_mode_t::raw;
++}
++
++static size_t rpc_legacy_mask_bytes() {
++    return (rpc_mask_mode() == rpc_mask_mode_t::cap64 ? 64 : 32) * size_t(1024 * 1024);
++}
++
++static constexpr size_t rpc_mask_metadata_bytes = 1024 * 1024;
++
++static size_t rpc_mask_staging_bytes() {
++    static const size_t bytes = []() -> size_t {
++        if (const char * value = std::getenv("MYLLAMA_RPC_MASK_STAGING_MIB")) {
++            char * end;
++            const long mib = std::strtol(value, &end, 10);
++            if (!*end && mib >= 1 && mib <= 16) { return mib * size_t(1024 * 1024); }
++        }
++        return 4 * size_t(1024 * 1024);
++    }();
++    return bytes;
++}
++
++static bool rpc_mask_trace() {
++    static const bool enabled = std::getenv("PHASE3_MASK_TRACE") != nullptr;
++    return enabled;
++}
++
++// Expand a bounded element range, even when a single row exceeds the staging capacity.
++template <typename T>
++static void rpc_expand_mask_range(const std::vector<uint32_t> & limits, size_t cols, T neg_inf,
++                                  size_t at, size_t count, uint8_t * out) {
++    while (count) {
++        const size_t column = at % cols;
++        const size_t run = std::min(count, cols - column);
++        const size_t prefix = limits[at / cols];
++        const size_t zero = column < prefix ? std::min(run, prefix - column) : 0;
++        std::memset(out, 0, zero * sizeof(T));
++        for (size_t i = zero; i < run; ++i) {
++            std::memcpy(out + i * sizeof(T), &neg_inf, sizeof(T));
++        }
++        at += run;
++        count -= run;
++        out += run * sizeof(T);
++    }
++}
++static bool rpc_send_mask_rows(rpc_dispatcher & dispatcher, const ggml_tensor * tensor, const void * data, size_t offset, size_t size, bool async) {
++    const bool bounded = rpc_mask_mode() == rpc_mask_mode_t::bounded && dispatcher.supports_bounded_mask_rows();
++    if (!dispatcher.supports_mask_rows() || rpc_mask_mode() == rpc_mask_mode_t::raw ||
++        offset || size < 65536 || (!bounded && size > rpc_legacy_mask_bytes()) ||
++        !strstr(tensor->name, "mask") || !ggml_is_contiguous(tensor) || tensor->ne[0] < 32 ||
++        uint64_t(tensor->ne[0]) > UINT32_MAX ||
++        (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) || size != ggml_nbytes(tensor)) {
++        return false;
++    }
++
++    const size_t cols = tensor->ne[0], rows = ggml_nrows(tensor);
++    if (!rows || rows > rpc_mask_metadata_bytes / sizeof(uint32_t)) { return false; }
++    std::vector<uint32_t> limits;
++    bool ok = tensor->type == GGML_TYPE_F16 ?
++        rpc_pack_mask<uint16_t>(data, rows, cols, 0xfc00u, limits) :
++        rpc_pack_mask<uint32_t>(data, rows, cols, 0xff800000u, limits);
++    if (!ok) { return false; }
++    size_t bytes;
++    auto msg = serialize_set_tensor(serialize_tensor(tensor), rpc_mask_rows, 0, limits.data(),
++                                    limits.size()*sizeof(uint32_t), bytes);
++    if (async) {
++        dispatcher.send_async(RPC_CMD_SET_TENSOR, msg, bytes);
++    } else {
++        dispatcher.send(RPC_CMD_SET_TENSOR, msg, bytes, nullptr, 0, nullptr, 0);
++    }
++    return true;
++}
++
+ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_rpc_buffer_context * ctx = (ggml_backend_rpc_buffer_context *)buffer->context;
++    if (rpc_send_mask_rows(*ctx->dispatcher, tensor, data, offset, size, false)) { return; }
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+     uint8_t cache_flag = 0;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+@@ -1179,30 +1269,15 @@
+ 
+ // A causal mask often consists of a zero prefix and negative infinity in each
+ // row. Verify the actual bit pattern before replacing a row by its prefix length.
+-static constexpr uint8_t rpc_mask_rows = 2;
+-static constexpr size_t rpc_max_mask_bytes = 32 * 1024 * 1024;
+-static bool rpc_send_mask_rows(ggml_backend_rpc_context * ctx, const ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+-    if (!ctx->dispatcher->supports_mask_rows() || offset || size < 65536 || size > rpc_max_mask_bytes ||
+-        !strstr(tensor->name, "mask") || !ggml_is_contiguous(tensor) || tensor->ne[0] < 32 ||
+-        (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) || size != ggml_nbytes(tensor)) {
+-        return false;
+-    }
+-    size_t cols = tensor->ne[0], rows = ggml_nrows(tensor);
+-    std::vector<uint32_t> limits;
+-    bool ok = tensor->type == GGML_TYPE_F16 ?
+-        rpc_pack_mask<uint16_t>(data, rows, cols, 0xfc00u, limits) :
+-        rpc_pack_mask<uint32_t>(data, rows, cols, 0xff800000u, limits);
+-    if (!ok) { return false; }
+-    size_t bytes;
+-    auto msg = serialize_set_tensor(serialize_tensor(tensor), rpc_mask_rows, 0, limits.data(),
+-                                    limits.size()*sizeof(uint32_t), bytes);
+-    ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, msg, bytes);
+-    return true;
+-}
+-
+ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
+-    if (rpc_send_mask_rows(ctx, tensor, data, offset, size)) { return; }
++    const bool packed = rpc_send_mask_rows(*ctx->dispatcher, tensor, data, offset, size, true);
++    if (rpc_mask_trace() && std::strstr(tensor->name, "mask")) {
++        fprintf(stderr, "phase3 mask_tx endpoint=%s cols=%lld rows=%lld dense=%zu packed=%d bounded_peer=%d\n",
++                ctx->name.c_str(), (long long) tensor->ne[0], (long long) ggml_nrows(tensor),
++                size, int(packed), int(ctx->dispatcher->supports_bounded_mask_rows()));
++    }
++    if (packed) { return; }
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+     uint8_t cache_flag = 0;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+@@ -1541,6 +1616,7 @@
+     std::vector<comm_state> comm_states;
+     // SET_TENSOR data is received in chunks through this buffer
+     std::vector<uint8_t> set_tensor_buf;
++    std::unique_ptr<uint8_t[]> mask_staging;
+ };
+ 
+ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+@@ -1548,6 +1624,7 @@
+     response.minor = RPC_PROTO_MINOR_VERSION;
+     response.patch = RPC_PROTO_PATCH_VERSION;
+     response.flags = RPC_DISPATCHER_FLAGS_MASK_ROWS | (cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0);
++    if (rpc_bounded_mask_server()) { response.flags |= RPC_DISPATCHER_FLAGS_MASK_ROWS_BOUNDED; }
+     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
+ }
+ 
+@@ -1836,31 +1913,65 @@
+ 
+     if (cache_flag == rpc_mask_rows) {
+         if (offset || (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) ||
+-            tensor->ne[0] < 32 || tensor->ne[0] > int64_t(rpc_max_mask_bytes) || !wire_size ||
+-            wire_size % sizeof(uint32_t) || wire_size > rpc_max_mask_bytes / 16) {
++            tensor->ne[0] < 32 || uint64_t(tensor->ne[0]) > UINT32_MAX || !wire_size ||
++            wire_size % sizeof(uint32_t) || wire_size > rpc_mask_metadata_bytes ||
++            !ggml_is_contiguous(tensor)) {
+             return false;
+         }
+-        size_t width = ggml_type_size(tensor->type), cols = tensor->ne[0], rows = wire_size / sizeof(uint32_t);
+-        if (rows > rpc_max_mask_bytes / width / cols) { return false; }
++        const bool bounded = rpc_bounded_mask_server();
++        const size_t width = ggml_type_size(tensor->type);
++        const size_t cols = tensor->ne[0], rows = wire_size / sizeof(uint32_t);
+         size_t tensor_rows = 1;
+         for (int d = 1; d < GGML_MAX_DIMS; ++d) {
+             if (tensor->ne[d] < 1 || size_t(tensor->ne[d]) > rows / tensor_rows) { return false; }
+             tensor_rows *= size_t(tensor->ne[d]);
+         }
+-        if (tensor_rows != rows || !ggml_is_contiguous(tensor)) { return false; }
++        if (tensor_rows != rows || cols > SIZE_MAX / width / rows) { return false; }
+         size = rows * cols * width;
+-        auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(tensor->buffer));
+-        size_t capacity = ggml_backend_buffer_get_size(tensor->buffer);
++        const auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(tensor->buffer));
++        const size_t capacity = ggml_backend_buffer_get_size(tensor->buffer);
+         if (in_tensor->data < base || in_tensor->data - base > capacity ||
+-            size > capacity - (in_tensor->data - base) || size != ggml_nbytes(tensor)) { return false; }
++            size > capacity - (in_tensor->data - base) || size != ggml_nbytes(tensor) ||
++            (!bounded && size > rpc_legacy_mask_bytes())) { return false; }
++
++        const auto start = ggml_time_us();
+         std::vector<uint32_t> limits(rows);
+-        if (!sock->recv_data(limits.data(), wire_size)) { return false; }
+-        set_tensor_buf.resize(size);
+-        bool ok = width == 2 ? rpc_unpack_mask<uint16_t>(limits, cols, 0xfc00u, set_tensor_buf.data()) :
+-                               rpc_unpack_mask<uint32_t>(limits, cols, 0xff800000u, set_tensor_buf.data());
+-        if (!ok) { return false; }
+-        sync_all_backends();
+-        ggml_backend_tensor_set(tensor, set_tensor_buf.data(), 0, size);
++        if (!sock->recv_data(limits.data(), wire_size) ||
++            std::any_of(limits.begin(), limits.end(), [cols](uint32_t x) { return x > cols; })) { return false; }
++
++        size_t dense_staging;
++        if (bounded) {
++            dense_staging = rpc_mask_staging_bytes();
++            if (!mask_staging) { mask_staging = std::make_unique<uint8_t[]>(dense_staging); }
++
++            // No data in the shared destination may change until the prior graph is done.
++            // The synchronous tensor write also ends the lifetime of each host staging tile.
++            sync_all_backends();
++            const size_t elements = size / width;
++            const size_t tile_elements = dense_staging / width;
++            for (size_t done = 0; done < elements;) {
++                const size_t count = std::min(elements - done, tile_elements);
++                if (width == 2) {
++                    rpc_expand_mask_range<uint16_t>(limits, cols, 0xfc00u, done, count, mask_staging.get());
++                } else {
++                    rpc_expand_mask_range<uint32_t>(limits, cols, 0xff800000u, done, count, mask_staging.get());
++                }
++                ggml_backend_tensor_set(tensor, mask_staging.get(), done * width, count * width);
++                done += count;
++            }
++        } else {
++            set_tensor_buf.resize(size);
++            const bool ok = width == 2 ? rpc_unpack_mask<uint16_t>(limits, cols, 0xfc00u, set_tensor_buf.data()) :
++                                         rpc_unpack_mask<uint32_t>(limits, cols, 0xff800000u, set_tensor_buf.data());
++            if (!ok) { return false; }
++            sync_all_backends();
++            ggml_backend_tensor_set(tensor, set_tensor_buf.data(), 0, size);
++            dense_staging = set_tensor_buf.capacity();
++        }
++        if (rpc_mask_trace()) {
++            fprintf(stderr, "phase3 mask_rx cols=%zu rows=%zu wire=%zu dense=%zu staging=%zu usec=%lld bounded=%d\n",
++                    cols, rows, wire_size, size, dense_staging, (long long) (ggml_time_us() - start), int(bounded));
++        }
+         return true;
+     }
+     if (cache_flag > 1) { return false; }

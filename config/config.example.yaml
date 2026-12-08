@@ -5,6 +5,8 @@ runtime:
   default_backend: llama.cpp
   myllama_v4_root: ./myllama/releases/myllama_v4
   myllama_v4_cuda_lib_dir: /usr/local/cuda-13.2/lib64
+  myllama_v5_root: ./myllama/releases/myllama_v5
+  myllama_v5_cuda_lib_dir: /usr/local/cuda-13.2/lib64
   llama_cpp:
     root: ./inference_backends/llama.cpp
     server_binary: ./inference_backends/llama.cpp/build/bin/llama-server

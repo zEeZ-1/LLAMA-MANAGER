@@ -22,6 +22,8 @@ class Runtime(BaseModel):
     llama_cpp: LlamaCpp = Field(default_factory=LlamaCpp)
     myllama_v4_root: Path = Path("myllama/releases/myllama_v4")
     myllama_v4_cuda_lib_dir: Path = Path("/usr/local/cuda-13.2/lib64")
+    myllama_v5_root: Path = Path("myllama/releases/myllama_v5")
+    myllama_v5_cuda_lib_dir: Path = Path("/usr/local/cuda-13.2/lib64")
 
 
 class Models(BaseModel):
@@ -146,6 +148,8 @@ class Settings(BaseModel):
 
         self.runtime.myllama_v4_root = path(self.runtime.myllama_v4_root)
         self.runtime.myllama_v4_cuda_lib_dir = path(self.runtime.myllama_v4_cuda_lib_dir)
+        self.runtime.myllama_v5_root = path(self.runtime.myllama_v5_root)
+        self.runtime.myllama_v5_cuda_lib_dir = path(self.runtime.myllama_v5_cuda_lib_dir)
         self.runtime.llama_cpp.root = path(self.runtime.llama_cpp.root)
         self.runtime.llama_cpp.server_binary = path(
             self.runtime.llama_cpp.server_binary

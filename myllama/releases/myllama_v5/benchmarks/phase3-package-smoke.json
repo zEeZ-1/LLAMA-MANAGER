@@ -1,0 +1,125 @@
+{
+  "archive_extracted_on_all_hosts": true,
+  "results": [
+    {
+      "mode": "myllama_v4-phase3-package",
+      "case": "mpi4096",
+      "trial": 1,
+      "input_tokens": 4096,
+      "output_tokens": 2,
+      "ttft_s": 4.8681690560006246,
+      "wall_s": 5.102710400002252,
+      "first_event_tokens": 1,
+      "decode_tps": 4.968944494374515,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 4096,
+        "prompt_ms": 4858.153,
+        "prompt_per_token_ms": 1.186072509765625,
+        "prompt_per_second": 843.1187737397319,
+        "predicted_n": 2,
+        "predicted_ms": 205.446,
+        "predicted_per_token_ms": 205.446,
+        "predicted_per_second": 4.867459089006357
+      },
+      "ids": [
+        7262,
+        13
+      ],
+      "planned_chunks": [
+        1024,
+        1024,
+        1024,
+        1024
+      ]
+    },
+    {
+      "mode": "myllama_v4-phase3-package",
+      "case": "mpi32768",
+      "trial": 1,
+      "input_tokens": 32768,
+      "output_tokens": 2,
+      "ttft_s": 31.45520361599847,
+      "wall_s": 31.68033529600143,
+      "first_event_tokens": 1,
+      "decode_tps": 5.733603041932625,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 32768,
+        "prompt_ms": 31413.14,
+        "prompt_per_token_ms": 0.9586529541015625,
+        "prompt_per_second": 1043.1303588243645,
+        "predicted_n": 2,
+        "predicted_ms": 185.732,
+        "predicted_per_token_ms": 185.732,
+        "predicted_per_second": 5.384101824133698
+      },
+      "ids": [
+        369,
+        1381
+      ],
+      "planned_chunks": [
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024,
+        1024
+      ]
+    }
+  ],
+  "workers": {
+    "12": {
+      "max_dense_mask_bytes": 67108864,
+      "mask_staging_bytes": 4194304,
+      "tile_policy_trace": true
+    },
+    "11": {
+      "max_dense_mask_bytes": 67108864,
+      "mask_staging_bytes": 4194304,
+      "tile_policy_trace": true
+    }
+  },
+  "controller_policy_trace": true,
+  "after": {
+    "192.168.50.13": {
+      "gdm": "active",
+      "test_ports_closed": true
+    },
+    "192.168.50.12": {
+      "gdm": "active",
+      "test_ports_closed": true
+    },
+    "192.168.50.11": {
+      "gdm": "active",
+      "test_ports_closed": true
+    }
+  },
+  "note": "HTTP smoke via package entry points, with tracing enabled"
+}

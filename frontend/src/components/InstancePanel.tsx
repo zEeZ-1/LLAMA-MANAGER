@@ -138,9 +138,7 @@ export function InstancePanel({ onClose }: { onClose: () => void }) {
               </div>
               <p className="managed-instance-model">
                 {i.model_name} ·{" "}
-                {i.runtime_type === "myllama_v4"
-                  ? "myllama v4"
-                  : i.runtime_type}
+                {i.runtime_type.replace(/^myllama_v/, "myllama v")}
                 <span>{i.capabilities?.image_input ? "图文" : "文本"}</span>
               </p>
               <div className="managed-instance-params">

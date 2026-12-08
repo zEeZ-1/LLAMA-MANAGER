@@ -1,0 +1,100 @@
+{
+  "release": "myllama_v5",
+  "release_date": "2026-12-08",
+  "platform": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2",
+  "source_base": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
+  "controller_build": "Phase 8 H16-Min / Phase 9 semantic service overlay",
+  "default": {
+    "mode": "rolling",
+    "H": 16,
+    "Q": 2,
+    "P": 6,
+    "W": 8,
+    "context": 16640,
+    "batch": 16384,
+    "ubatch": 1024,
+    "spec_type": "none",
+    "kv": "q8_0",
+    "model_layers": [
+      12,
+      14,
+      14
+    ],
+    "rpc_buffer_max_mib": 512,
+    "chunk_scheduler": "HQPC-H16-Min",
+    "rpc_mask_staging_mib": 4,
+    "mmq_tile_policy": "profiles/mmq-tile-c.conf",
+    "beam": 8,
+    "grid": 64,
+    "candidates": [
+      128,
+      192,
+      256,
+      320,
+      384,
+      448,
+      512,
+      576,
+      640,
+      704,
+      768,
+      832,
+      896,
+      960,
+      1024
+    ],
+    "reference": [
+      "Max",
+      "DCPP"
+    ],
+    "time_model": "Observed / Phase 7 Robust M1",
+    "m2": false,
+    "decode_route": "native for pure decode; rolling for legally partitioned mixed batches"
+  },
+  "model_bundled": false,
+  "worker_lineage": "myllama_v4 bounded-mask worker and Tile C",
+  "profile": "profiles/default.profile",
+  "frozen_controller": {
+    "libllama.so.1": "dde93acff568b38785423f15b2a65a253482bd2b6e5fc73d5d3932aa1ee82c6d",
+    "libggml-base.so.1": "ecdf32ad225a8189a54578e5b0907d674bbfe28496b507770d333cc3c813f19c",
+    "libllama-server-impl.so": "12fbafbe353173cf465d868fdf707cd932265c78cbf78601ff6ebfe8c6922be7"
+  },
+  "symlinks": {
+    "bin/libggml-base.so": "libggml-base.so.1",
+    "bin/libggml-base.so.1": "libggml-base.so.1.0.0",
+    "bin/libggml-cpu.so": "libggml-cpu.so.1",
+    "bin/libggml-cpu.so.1": "libggml-cpu.so.1.0.0",
+    "bin/libggml-cuda.so": "libggml-cuda.so.1",
+    "bin/libggml-cuda.so.1": "libggml-cuda.so.1.0.0",
+    "bin/libggml-rpc.so": "libggml-rpc.so.1",
+    "bin/libggml-rpc.so.1": "libggml-rpc.so.1.0.0",
+    "bin/libggml.so": "libggml.so.1",
+    "bin/libggml.so.1": "libggml.so.1.0.0",
+    "bin/libllama-common.so": "libllama-common.so.1",
+    "bin/libllama-common.so.1": "libllama-common.so.1.0.0",
+    "bin/libllama.so": "libllama.so.1",
+    "bin/libllama.so.1": "libllama.so.1.0.0",
+    "bin/libmtmd.so": "libmtmd.so.1",
+    "bin/libmtmd.so.1": "libmtmd.so.1.0.0"
+  },
+  "revision": "hqpc-h16-min",
+  "predecessor": "myllama_v4",
+  "bundled_features": [
+    "unified rolling prefill",
+    "bounded attention mask expansion",
+    "ordinary dynamic prefill chunks",
+    "shape and quantization MMQ policy C",
+    "Observed HQPC H16-Min",
+    "Phase 9 native pure decode route",
+    "semantic prefill/decode batch roles"
+  ],
+  "phase3_artifacts": {
+    "bin/libggml-rpc.so.1.0.0": "ce37feb4c4af5cb6ec4a2a5f7d68d7016b2941ae9f619646b5ef19a4fd9af8ff",
+    "kernels/mmq-policy-c.so": "ca79f77b7c5b43fad4d011e7a86e1ef6846e7a67a6b7ec77693c3ae6cfc36a2e",
+    "source/mask-rpc.patch": "29d44ae0c851f0efecd997959485e7594cf4e8270f18a3e2eeb81996c86f0fe9",
+    "source/tile-policy.cu": "8f8a7888143487ca4a34b8350d428e7c8e119335a8a58b1f600afad09eb5d1ad",
+    "profiles/mmq-tile-c.conf": "8d03e7d4aa4ca4248881439f02aba5d52588629977a8349cf10aa7e60bea6497"
+  },
+  "cost_profile": "profiles/m1-robust.cost",
+  "planner_profile": "profiles/m1-robust.cost.p8"
+}

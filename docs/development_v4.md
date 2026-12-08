@@ -19,3 +19,12 @@ AscNet 界面版本为 v4，API 和前端包版本为 0.4.0。后端版本 `myll
 估算使用采样时刻的资源。实际分配受整层粒度、模型的循环状态、缓存、预填充图和其他进程影响，估算结果只作为创建参数的起点。
 
 `GET /api/v1/backends` 返回后端列表及可用性，`POST /api/v1/instances/recommend` 计算建议且不占用 worker。创建请求用 `backend` 选运行时，省略时沿用 llama.cpp。
+
+
+## myllama v5 适配
+
+解压 v5 运行包到 `myllama/releases/myllama_v5`，或用 `runtime.myllama_v5_root` 指向现有解压目录。非默认 CUDA 路径由 `runtime.myllama_v5_cuda_lib_dir` 指定。应用版本沿用 0.4.0，实例记录通过 `myllama_v5` 标识所选推理后端。
+
+在创建表单中选择 myllama v5 后，选用 Qwen3.5 MoE 文本模型。设备仍按首端 RPC、本机 CUDA0、末端 RPC 排列。现有 slot、上下文和分片权重表单同样适用。总上下文范围是 1024 至 33024，须按 `256 × slot 数` 对齐。推荐接口按 v5 的容量上限估算，所选模型和节点仍决定实际可用容量。
+
+适配器优先加载三份冻结主控库，包括 v5 的 `libllama-server-impl.so`，并使用运行包的 H16-Min 调度、P6 / Q2 / W8、成本模型及 Tile C 配置。纯解码和混合批次的路由由 v5 自身决定。实例 profile 随上下文调整，逻辑 batch 上限为 32768，ubatch 按发布包固定为 1024。远端仍按 AscNet 的已有流程管理，启用 v5 的有界掩码优化需要 worker 声明相应 RPC 能力。

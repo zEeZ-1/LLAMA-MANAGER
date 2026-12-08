@@ -1,0 +1,63 @@
+{
+  "results": [
+    {
+      "mode": "myllama_v4-package",
+      "case": "tarfile4096",
+      "trial": 1,
+      "input_tokens": 4096,
+      "output_tokens": 2,
+      "ttft_s": 4.975962080003228,
+      "wall_s": 5.196632992010564,
+      "first_event_tokens": 1,
+      "decode_tps": 5.238893545430608,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 4096,
+        "prompt_ms": 4965.351,
+        "prompt_per_token_ms": 1.212243896484375,
+        "prompt_per_second": 824.916506406093,
+        "predicted_n": 2,
+        "predicted_ms": 196.567,
+        "predicted_per_token_ms": 196.567,
+        "predicted_per_second": 5.087323915000992
+      },
+      "ids": [
+        198,
+        309
+      ],
+      "unified_chunks": 4
+    },
+    {
+      "mode": "myllama_v4-package",
+      "case": "tarfile9473",
+      "trial": 1,
+      "input_tokens": 9473,
+      "output_tokens": 2,
+      "ttft_s": 9.553684640035499,
+      "wall_s": 9.71130460803397,
+      "first_event_tokens": 1,
+      "decode_tps": 7.0458069913122285,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 9473,
+        "prompt_ms": 9545.133,
+        "prompt_per_token_ms": 1.0076145888314156,
+        "prompt_per_second": 992.4429549593494,
+        "predicted_n": 2,
+        "predicted_ms": 141.966,
+        "predicted_per_token_ms": 141.966,
+        "predicted_per_second": 7.043940098333404
+      },
+      "ids": [
+        33694,
+        487
+      ],
+      "unified_chunks": 10
+    }
+  ],
+  "after": {
+    "192.168.50.13": "NV Power Mode: MAXN_SUPER\n2\n1000\nactive\n               total        used        free      shared  buff/cache   available\nMem:            7546        1870        5418           2         485        5675\nSwap:           2047         749        1298",
+    "192.168.50.12": "NV Power Mode: MAXN_SUPER\n2\n1000\nactive\n               total        used        free      shared  buff/cache   available\nMem:            7546        1475        4775          22        1514        6071\nSwap:           2047         112        1935",
+    "192.168.50.11": "NV Power Mode: MAXN_SUPER\n2\n1000\nactive\n               total        used        free      shared  buff/cache   available\nMem:            7546        1530        5639           9         585        6015\nSwap:           2047         169        1878"
+  }
+}

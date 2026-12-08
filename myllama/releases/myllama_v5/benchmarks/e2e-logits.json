@@ -1,0 +1,19 @@
+{
+  "count": 744960,
+  "bitwise": true,
+  "max_abs": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "rms": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "same_top": [
+    true,
+    true,
+    true
+  ]
+}

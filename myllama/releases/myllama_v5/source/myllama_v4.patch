@@ -1,0 +1,3431 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 5dc7c8d..e57c9cf 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1658,6 +1658,26 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.n_ubatch = value;
+         }
+     ).set_env("LLAMA_ARG_UBATCH"));
++    add_opt(common_arg(
++        {"--rpc-prefill-schedule"}, "legacy|pipeline",
++        "scheduling mode for single-sequence distributed prefill (default: legacy)",
++        [](common_params & params, const std::string & value) {
++            if (value != "legacy" && value != "pipeline") {
++                throw std::invalid_argument("expected legacy or pipeline");
++            }
++            params.rpc_prefill_pipeline = value == "pipeline";
++        }
++    ).set_env("LLAMA_ARG_RPC_PREFILL_SCHEDULE"));
++    add_opt(common_arg(
++        {"--rpc-prefill-window"}, "N",
++        "maximum in-flight prefill microbatches, 2 through 8 (default: 2)",
++        [](common_params & params, int value) {
++            if (value < 2 || value > 8) {
++                throw std::invalid_argument("expected a window between 2 and 8");
++            }
++            params.rpc_prefill_window = value;
++        }
++    ).set_env("LLAMA_ARG_RPC_PREFILL_WINDOW"));
+     add_opt(common_arg(
+         {"--keep"}, "N",
+         string_format("number of tokens to keep from the initial prompt (default: %d, -1 = all)", params.n_keep),
+diff --git a/common/common.cpp b/common/common.cpp
+index 657dcdb..94b19f7 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1389,6 +1389,9 @@ common_init_result::common_init_result(common_params & params, bool model_only)
+         return;
+     }
+ 
++    if (params.rpc_prefill_pipeline) {
++        llama_set_rpc_prefill_window(lctx, params.rpc_prefill_window);
++    }
+     pimpl->context.reset(lctx);
+ 
+     set_process_priority(params.cpuparams.priority);
+@@ -1533,11 +1536,62 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
+             tmp.push_back(decoder_start_token_id);
+         }
+         if (llama_model_has_decoder(model)) {
+-            tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
++            const bool rpc_warmup = params.rpc_prefill_pipeline && params.n_parallel == 1 && llama_vocab_n_tokens(vocab) > 0 &&
++                !llama_model_has_encoder(model) &&
++                std::any_of(params.devices.begin(), params.devices.end(), [](ggml_backend_dev_t dev) {
++                    return dev && strncmp(ggml_backend_dev_name(dev), "RPC", 3) == 0;
++                });
++            if (rpc_warmup) {
++                // Exercise the same graph shapes and streams before service readiness.
++                // All prompt and recurrent state is cleared below, including on failure.
++                size_t n = std::min<size_t>({4096, llama_n_ctx_seq(lctx), llama_n_batch(lctx),
++                                             size_t(llama_n_ubatch(lctx))*params.rpc_prefill_window});
++                tmp.resize(n);
++                const uint32_t vocab_size = llama_vocab_n_tokens(vocab);
++                uint32_t state = 42;
++                for (auto & token : tmp) {
++                    state = 1664525u * state + 1013904223u;
++                    token = state % vocab_size;
++                }
++                COM_INF("%s: warming distributed prefill with %zu synthetic tokens\n", __func__, n);
++            } else {
++                tmp.resize(std::min(tmp.size(), (size_t) params.n_batch));
++            }
+             common_batch batch = common_batch_get_one(lctx, tmp);
+             std::vector<float> zeros;
+             common_batch_set_zero_state(batch, model, zeros);
+-            llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++            if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++                COM_WRN("%s: decoder warmup did not complete\n", __func__);
++            }
++            if (rpc_warmup) {
++                llama_synchronize(lctx);
++                llama_memory_clear(llama_get_memory(lctx), true);
++
++                // Exercise text lookup after the large device allocations. The
++                // sample comes from the model vocabulary, independent of requests.
++                std::string text;
++                const uint32_t vocab_size = llama_vocab_n_tokens(vocab);
++                uint32_t seed = 71;
++                for (size_t i = 0; i < 8192 && text.size() < 65536; ++i) {
++                    seed = 1664525u * seed + 1013904223u;
++                    auto word = llama_vocab_get_text(vocab, seed % vocab_size);
++                    size_t len = strlen(word);
++                    if (len <= 96) {
++                        text.append(word, len);
++                        text.push_back(' ');
++                    }
++                }
++                auto tokens = common_tokenize(vocab, text, false, true);
++                if (tokens.size() >= tmp.size()) {
++                    tokens.resize(tmp.size());
++                    common_batch second = common_batch_get_one(lctx, tokens);
++                    common_batch_set_zero_state(second, model, zeros);
++                    if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, second.get()) != 0) {
++                        COM_WRN("%s: distributed text warmup did not complete\n", __func__);
++                    }
++                    llama_synchronize(lctx);
++                }
++            }
+         }
+         llama_memory_clear(llama_get_memory(lctx), true);
+         llama_synchronize(lctx);
+diff --git a/common/common.h b/common/common.h
+index 9b9e892..ec1defc 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -477,6 +477,8 @@ struct common_params {
+     int32_t n_predict             =    -1; // max. number of new tokens to predict, -1 == no limit
+     int32_t n_ctx                 =     0; // context size, 0 == context the model was trained with
+     int32_t n_batch               =  2048; // logical batch size for prompt processing (must be >=32 to use BLAS)
++    bool rpc_prefill_pipeline     = false;
++    int32_t rpc_prefill_window    = 2;
+     int32_t n_ubatch              =   512; // physical batch size for prompt processing (must be >=32 to use BLAS)
+     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
+     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
+diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
+index afb8633..e6dd46c 100644
+--- a/ggml/include/ggml-backend.h
++++ b/ggml/include/ggml-backend.h
+@@ -361,6 +361,10 @@ extern "C" {
+     GGML_API ggml_backend_t       ggml_backend_sched_get_backend(ggml_backend_sched_t sched, int i);
+ 
+     // Get the number of splits of the last graph
++    // Run preallocated graphs in token order. Earlier blocks must have no caller-visible GPU outputs.
++    // Model state shared by these graphs must be updated in order on the same backend.
++    GGML_API enum ggml_status ggml_backend_sched_graph_compute_window(ggml_backend_sched_t * schedulers, size_t count);
++
+     GGML_API int                  ggml_backend_sched_get_n_splits(ggml_backend_sched_t sched);
+     GGML_API int                  ggml_backend_sched_get_n_copies(ggml_backend_sched_t sched);
+ 
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 65d2bea..96cd15f 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -1,4 +1,5 @@
+ #include "ggml-alloc.h"
++#include "ggml-pipeline-scratch.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml.h"
+ #include "ggml-impl.h"
+@@ -393,11 +394,12 @@ static size_t ggml_dyn_tallocr_max_size(struct ggml_dyn_tallocr * alloc, int chu
+ // virtual buffer with contiguous memory range, split into multiple backend buffers (chunks)
+ 
+ struct vbuffer {
++    unsigned owners; // modified only by the scheduler owner thread
+     ggml_backend_buffer_t chunks[GGML_VBUFFER_MAX_CHUNKS];
+ };
+ 
+ static void ggml_vbuffer_free(struct vbuffer * buf) {
+-    if (buf == NULL) {
++    if (buf == NULL || --buf->owners != 0) {
+         return;
+     }
+     for (int i = 0; i < GGML_VBUFFER_MAX_CHUNKS; ++i) {
+@@ -424,6 +426,7 @@ static struct vbuffer * ggml_vbuffer_alloc(ggml_backend_buffer_type_t buft, cons
+         return NULL;
+     }
+ 
++    buf->owners = 1;
+     for (int n = 0; n < talloc->n_chunks; n++) {
+         size_t chunk_size = talloc->chunks[n]->max_size;
+         buf->chunks[n] = ggml_backend_buft_alloc_buffer(buft, chunk_size);
+@@ -1094,6 +1097,75 @@ bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph * graph)
+     return true;
+ }
+ 
++// Graph tensors are already materialized when the next block is prepared. Move the
++// allocator's placement history independently of those tensors. Host input storage
++// stays private; outstanding graphs retain their refcount on device buffers.
++bool ggml_gallocr_inherit_layout(ggml_gallocr_t dst, ggml_gallocr_t src) {
++    GGML_ASSERT(dst != src && dst->n_buffers == src->n_buffers);
++    struct vbuffer ** replacement = calloc(dst->n_buffers, sizeof(*replacement));
++    if (!replacement) { return false; }
++    // Allocate before releasing any destination memory. A failed admission must
++    // leave the current native scheduler usable for rollback and subsequent calls.
++    for (int i = 0; i < src->n_buffers; ++i) {
++        GGML_ASSERT(src->bufts[i] == dst->bufts[i]);
++        int first = 0;
++        while (first < i && src->bufts[first] != src->bufts[i]) { ++first; }
++        if (first < i || !src->buffers[i] || !ggml_backend_buft_is_host(src->bufts[i])) {
++            continue;
++        }
++        struct ggml_dyn_tallocr * required = src->buf_tallocs[i];
++        bool fits = dst->buffers[i] != NULL;
++        for (int k = 0; fits && k < required->n_chunks; ++k) {
++            fits = ggml_vbuffer_chunk_size(dst->buffers[i], k) >= ggml_dyn_tallocr_max_size(required, k);
++        }
++        if (!fits) {
++            replacement[i] = ggml_vbuffer_alloc(dst->bufts[i], required, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++            if (!replacement[i]) {
++                for (int j = 0; j < i; ++j) { ggml_vbuffer_free(replacement[j]); }
++                free(replacement);
++                return false;
++            }
++        }
++    }
++    for (int i = 0; i < src->n_buffers; ++i) {
++        int first = 0;
++        while (first < i && src->bufts[first] != src->bufts[i]) { ++first; }
++        if (first < i) {
++            dst->buffers[i] = dst->buffers[first];
++            continue;
++        }
++        struct vbuffer * next = replacement[i];
++        if (!ggml_backend_buft_is_host(src->bufts[i]) && src->buffers[i] != dst->buffers[i]) {
++            next = src->buffers[i];
++            if (next) { ++next->owners; }
++        }
++        if (next) {
++            ggml_vbuffer_free(dst->buffers[i]);
++            dst->buffers[i] = next;
++        }
++    }
++    free(replacement);
++    struct ggml_dyn_tallocr ** allocators=dst->buf_tallocs;
++    free(dst->node_allocs);
++    free(dst->leaf_allocs);
++    dst->node_allocs=src->node_allocs; dst->n_nodes=src->n_nodes;
++    dst->leaf_allocs=src->leaf_allocs; dst->n_leafs=src->n_leafs;
++    dst->buf_tallocs=src->buf_tallocs;
++    src->node_allocs=NULL; src->n_nodes=0;
++    src->leaf_allocs=NULL; src->n_leafs=0;
++    src->buf_tallocs=allocators;
++    return true;
++}
++
++void ggml_gallocr_share_buffer(ggml_gallocr_t dst, ggml_gallocr_t src, int i) {
++    GGML_ASSERT(i >= 0 && i < dst->n_buffers && i < src->n_buffers);
++    GGML_ASSERT(dst->bufts[i] == src->bufts[i] && dst->buffers[i] == NULL);
++    if (src->buffers[i]) {
++        dst->buffers[i] = src->buffers[i];
++        ++dst->buffers[i]->owners;
++    }
++}
++
+ size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id) {
+     GGML_ASSERT(buffer_id >= 0 && buffer_id < galloc->n_buffers);
+ 
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+index 2e2f9c0..37fa2e9 100644
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -11,6 +11,14 @@
+ #include "ggml-backend.h"
+ #include "ggml-backend-impl.h"
+ #include "ggml-alloc.h"
++#include "ggml-pipeline-scratch.h"
++#include <condition_variable>
++#include <mutex>
++#include "ggml-pipeline.h"
++
++#include <chrono>
++#include <cinttypes>
++#include <future>
+ #include "ggml-impl.h"
+ 
+ #include <assert.h>
+@@ -1186,6 +1194,7 @@ struct ggml_backend_sched_split {
+ struct ggml_backend_sched {
+     bool is_reset; // true if the scheduler has been reset since the last graph split
+     bool is_alloc;
++    bool retired_arena;
+ 
+     int n_backends;
+ 
+@@ -2074,8 +2083,10 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
+ 
+         // the re-allocation may cause the split inputs to be moved to a different address
+         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
+-        for (int i = 0; i < sched->n_backends; i++) {
+-            ggml_backend_synchronize(sched->backends[i]);
++        if (!sched->retired_arena) {
++            for (int i = 0; i < sched->n_backends; i++) {
++                ggml_backend_synchronize(sched->backends[i]);
++            }
+         }
+ 
+         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
+@@ -2210,17 +2221,44 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+     }
+ }
+ 
+-static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
++// A linear window has one CPU prefix and separate arenas. Its host inputs remain
++// valid through the destination stream fence (RPC SET also owns a message copy).
++static bool ggml_pipeline_upload_host_input(ggml_backend_sched_t sched, ggml_backend_sched_split * split, ggml_tensor * input) {
++    auto host = ggml_backend_sched_get_tensor_backend(sched, input);
++    auto dst = sched->backends[split->backend_id];
++    if (!host || host == dst || ggml_backend_dev_type(ggml_backend_get_device(host)) != GGML_BACKEND_DEVICE_TYPE_CPU ||
++        !dst->iface.set_tensor_async ||
++        !ggml_is_contiguous(input)) {
++        return false;
++    }
++    auto * buf = input->view_src ? input->view_src->buffer : input->buffer;
++    auto * copy = tensor_copy(input, split->backend_id, sched->cur_copy);
++    if (!buf || !ggml_backend_buffer_is_host(buf) || !copy->buffer ||
++        ggml_backend_buffer_get_type(copy->buffer) != ggml_backend_get_default_buffer_type(dst) ||
++        !ggml_is_contiguous(copy) || ggml_nbytes(copy) != ggml_nbytes(input)) {
++        return false;
++    }
++    if (getenv("GGML_PIPELINE_UPLOAD_TRACE") && ggml_nbytes(input) >= 65536) {
++        GGML_LOG_INFO("pipeline upload: %s -> %s %zu bytes\n", input->name, ggml_backend_name(dst), ggml_nbytes(input));
++    }
++    ggml_backend_synchronize(host);
++    ggml_backend_tensor_set_async(dst, copy, input->data, 0, ggml_nbytes(input));
++    return true;
++}
++
++static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched, int first, int end,
++        const std::vector<ggml_tensor *> * staged = nullptr, bool asynchronous_upload = true) {
+     GGML_ASSERT(sched);
+     struct ggml_backend_sched_split * splits = sched->splits;
++    int prev_backend_id = first ? splits[first - 1].backend_id : -1;
++    static const bool trace_times = getenv("GGML_PIPELINE_TRACE") != nullptr;
+ 
+-    int prev_backend_id = -1;
+-
+-    for (int split_id = 0; split_id < sched->n_splits; split_id++) {
++    for (int split_id = first; split_id < end; split_id++) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+         int split_backend_id = split->backend_id;
+         ggml_backend_t split_backend = sched->backends[split_backend_id];
+ 
++        const int64_t start_us = trace_times ? ggml_time_us() : 0;
+         // ensure the previous split's async work has completed before we start
+         // this split, the allocator may have reused buffer regions across splits
+         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+@@ -2235,7 +2273,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+             struct ggml_tensor * input = split->inputs[input_id];
+-            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
++            if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)] &&
++                (!staged || (std::find(staged->begin(), staged->end(), input) == staged->end() &&
++                             (!asynchronous_upload || !ggml_pipeline_upload_host_input(sched, split, input))))) {
+                 ggml_backend_sched_copy_input(sched, split, input);
+             }
+         }
+@@ -2249,6 +2289,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        const int64_t ready_us = trace_times ? ggml_time_us() : 0;
+         if (!sched->callback_eval) {
+             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+             if (ec != GGML_STATUS_SUCCESS) {
+@@ -2288,17 +2329,615 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             }
+         }
+ 
++        // Optional synchronous trace for distinguishing routing drift from a boundary copy error.
++        if (getenv("MYLLAMA_ROLL_AUDIT") && split_id+1<sched->n_splits) {
++            auto & next=sched->splits[split_id+1];
++            for (int k=0;k<next.n_inputs;++k) {
++                auto * t=next.inputs[k];
++                if (t->type!=GGML_TYPE_F32 || t->ne[0]!=2048 || !t->buffer ||
++                    ggml_backend_buffer_is_host(t->buffer) || tensor_backend_id(t)!=split_backend_id ||
++                    !ggml_is_contiguous(t)) {continue;}
++                std::array<uint32_t,2048> row;
++                ggml_backend_tensor_get_async(split_backend,t,row.data(),ggml_nbytes(t)-sizeof(row),sizeof(row));
++                ggml_backend_synchronize(split_backend);
++                uint64_t hash=14695981039346656037ull;
++                for (auto v:row) {hash=(hash^v)*1099511628211ull;}
++                GGML_LOG_INFO("rolling audit: rank=%d name=%s rows=%lld hash=%" PRIx64 "\n",
++                    split_id,t->name,(long long)ggml_nrows(t),hash);
++                break;
++            }
++        }
+         // record the event of this split
+         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+         }
+ 
++        if (trace_times) {
++            GGML_LOG_INFO("ggml split: uid=%" PRIu64 " split=%d backend=%s copy=%d inputs=%d start_us=%" PRId64
++                          " ready_us=%" PRId64 " submitted_us=%" PRId64 "\n",
++                          split->graph.uid, split_id, ggml_backend_name(split_backend), sched->cur_copy, split->n_inputs,
++                          start_us, ready_us, ggml_time_us());
++        }
+         prev_backend_id = split_backend_id;
+     }
+ 
+     return GGML_STATUS_SUCCESS;
+ }
+ 
++// A device processes blocks in order. CPU graph inputs and in-transit activations
++// are private to each block, so accelerator scratch can be reused after its boundary read.
++void ggml_backend_sched_share_pipeline_scratch(ggml_backend_sched_t dst, ggml_backend_sched_t src) {
++    GGML_ASSERT(!dst->is_alloc && dst->n_backends == src->n_backends);
++    for (int i = 0; i < src->n_backends; ++i) {
++        GGML_ASSERT(dst->backends[i] == src->backends[i]);
++        if (!ggml_backend_buft_is_host(src->bufts[i]) &&
++            std::find(src->bufts, src->bufts + i, src->bufts[i]) == src->bufts + i) {
++            ggml_gallocr_share_buffer(dst->galloc, src->galloc, i);
++        }
++    }
++}
++bool ggml_backend_sched_pipeline_inputs_on_host(const ggml_cgraph * graph) {
++    for (int i = 0; i < graph->n_leafs; ++i) {
++        auto * input = graph->leafs[i];
++        if (input->flags & GGML_TENSOR_FLAG_INPUT) {
++            auto buf = input->view_src ? input->view_src->buffer : input->buffer;
++            if (!buf || !ggml_backend_buffer_is_host(buf)) { return false; }
++        }
++    }
++    return true;
++}
++
++struct ggml_pipeline_copy {
++    ggml_tensor * src;
++    ggml_tensor * dst;
++    ggml_backend_buffer_t host;
++};
++
++struct ggml_pipeline_wakeup {
++    std::mutex mutex;
++    std::condition_variable changed;
++    size_t generation = 0;
++};
++
++#include "ggml-prefill-water.h"
++
++struct ggml_pipeline_boundary {
++    bool ready = false;
++    bool time_read = false;
++    int64_t ready_us = 0;
++    std::vector<ggml_pipeline_copy> copies;
++    std::future<void> completed;
++
++    ~ggml_pipeline_boundary() {
++        if (completed.valid()) {
++            completed.wait();
++        }
++        for (auto & copy : copies) {
++            ggml_backend_buffer_free(copy.host);
++        }
++    }
++};
++
++static bool ggml_pipeline_prepare_boundary(ggml_backend_sched_t sched, int rank, ggml_pipeline_boundary & edge,
++        std::vector<ggml_backend_buffer_t> * recycled = nullptr) {
++    auto & from = sched->splits[rank];
++    auto & to   = sched->splits[rank + 1];
++    auto src_backend = sched->backends[from.backend_id];
++    auto dst_backend = sched->backends[to.backend_id];
++    const char * src = ggml_backend_name(src_backend);
++    const char * dst = ggml_backend_name(dst_backend);
++    ggml_backend_t cuda = nullptr;
++    if (strncmp(src, "RPC", 3) == 0 && strncmp(dst, "CUDA", 4) == 0) {
++        cuda = dst_backend;
++    } else if (strncmp(src, "CUDA", 4) == 0 && strncmp(dst, "RPC", 3) == 0) {
++        cuda = src_backend;
++    }
++    if (!cuda) {
++        return false;
++    }
++    auto host_type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(cuda));
++    if (!host_type) {
++        return false;
++    }
++    // Bound the extra staging storage per block and edge; other inputs use the normal copy path.
++    size_t remaining = 16 * 1024 * 1024;
++    edge.copies.reserve(to.n_inputs);
++    for (int i = 0; i < to.n_inputs; ++i) {
++        auto * input = to.inputs[i];
++        if (!sched->hv_tensor_requires_copy[hash_id(input)] || (input->flags & GGML_TENSOR_FLAG_INPUT) ||
++            !ggml_is_contiguous(input) || tensor_backend_id(input) != from.backend_id ||
++            std::find(from.graph.nodes, from.graph.nodes + from.graph.n_nodes, input) == from.graph.nodes + from.graph.n_nodes) {
++            continue;
++        }
++        const size_t bytes = ggml_nbytes(input);
++        auto * dest = tensor_copy(input, to.backend_id, sched->cur_copy);
++        auto src_buf = input->view_src ? input->view_src->buffer : input->buffer;
++        auto dst_buf = dest->view_src ? dest->view_src->buffer : dest->buffer;
++        if (!bytes || bytes > remaining || !ggml_is_contiguous(dest) || ggml_nbytes(dest) != bytes ||
++            !src_buf || !dst_buf || ggml_backend_buffer_get_type(src_buf) != ggml_backend_get_default_buffer_type(src_backend) ||
++            ggml_backend_buffer_get_type(dst_buf) != ggml_backend_get_default_buffer_type(dst_backend)) {
++            continue;
++        }
++        ggml_backend_buffer_t host=nullptr;
++        if (recycled && !recycled->empty()) {
++            auto it=std::find_if(recycled->begin(),recycled->end(),[&](ggml_backend_buffer_t buf) {
++                return ggml_backend_buffer_get_size(buf)>=bytes;
++            });
++            if (it!=recycled->end()) {host=*it;recycled->erase(it);}
++            else {ggml_backend_buffer_free(recycled->back());recycled->pop_back();}
++        }
++        if (!host) {host=ggml_backend_buft_alloc_buffer(host_type,bytes);}
++        if (!host) {
++            continue;
++        }
++        edge.copies.push_back({input, dest, host});
++        remaining -= bytes;
++    }
++    return !edge.copies.empty();
++}
++
++static bool ggml_pipeline_mark_read(ggml_backend_t src_backend, ggml_pipeline_boundary & edge, ggml_pipeline_wakeup & wakeup) {
++    // In the RPC case the marker follows the GET reply, not just the producer's graph submission.
++    auto ev = ggml_backend_event_new(ggml_backend_get_device(src_backend));
++    if (!ev) {
++        ggml_backend_synchronize(src_backend);
++        if (edge.time_read) {edge.ready_us=ggml_time_us();}
++        return false;
++    }
++    ggml_backend_event_record(ev, src_backend);
++    auto wait_read = [ev, &edge, &wakeup]() {
++        ggml_backend_event_synchronize(ev);
++        if (edge.time_read) {edge.ready_us=ggml_time_us();}
++        ggml_backend_event_free(ev);
++        {
++            std::lock_guard<std::mutex> lock(wakeup.mutex);
++            edge.ready = true;
++            ++wakeup.generation;
++        }
++        wakeup.changed.notify_all();
++    };
++    try {
++        edge.completed = std::async(std::launch::async, wait_read);
++    } catch (const std::bad_alloc &) {
++        wait_read();
++        return false;
++    } catch (const std::system_error &) {
++        wait_read();
++        return false;
++    }
++    return true;
++}
++
++static bool ggml_pipeline_stage_read(ggml_backend_t backend, ggml_pipeline_boundary & edge, ggml_pipeline_wakeup & wakeup) {
++    if (edge.copies.empty()) { return false; }
++    for (const auto & copy : edge.copies) {
++        ggml_backend_tensor_get_async(backend, copy.src, ggml_backend_buffer_get_base(copy.host), 0, ggml_nbytes(copy.src));
++    }
++    return ggml_pipeline_mark_read(backend, edge, wakeup);
++}
++
++enum ggml_status ggml_backend_sched_graph_compute_window(ggml_backend_sched_t * plans, size_t count) try {
++    if (!plans || !count || count > 8) {
++        return GGML_STATUS_FAILED;
++    }
++    for (size_t b = 0; b < count; ++b) {
++        if (!plans[b] || !plans[b]->is_alloc ||
++            std::find(plans, plans + b, plans[b]) != plans + b) {
++            return GGML_STATUS_FAILED;
++        }
++    }
++    const int ranks = plans[0]->n_splits;
++    bool linear = ranks > 1 && count > 1 && !getenv("GGML_PIPELINE_SERIAL");
++    std::vector<ggml_backend_t> devices;
++    for (int r = 0; r < ranks; ++r) {
++        auto backend = plans[0]->backends[plans[0]->splits[r].backend_id];
++        linear &= std::find(devices.begin(), devices.end(), backend) == devices.end();
++        devices.push_back(backend);
++    }
++    for (size_t b = 0; b < count && linear; ++b) {
++        auto sched = plans[b];
++        linear = sched->n_splits == ranks && !sched->callback_eval;
++        for (int r = 0; r < ranks && linear; ++r) {
++            linear = devices[r] == sched->backends[sched->splits[r].backend_id];
++        }
++    }
++    ggml_pipeline_wakeup wakeup;
++    std::vector<ggml_pipeline_boundary> edges(count * ranks);
++    // A value computed in shared accelerator scratch must be captured before that
++    // rank starts another block. Unusual topologies use the ordered serial path.
++    for (size_t b = 0; b < count && linear; ++b) {
++        auto sched = plans[b];
++        for (int r = 1; r < ranks && linear; ++r) {
++            auto & edge = edges[b * ranks + r - 1];
++            ggml_pipeline_prepare_boundary(sched, r - 1, edge);
++            auto & split = sched->splits[r];
++            for (int i = 0; i < split.n_inputs; ++i) {
++                auto * input = split.inputs[i];
++                auto * buf = input->view_src ? input->view_src->buffer : input->buffer;
++                if (buf && !ggml_backend_buffer_is_host(buf) &&
++                    ggml_backend_buffer_get_usage(buf) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++                    std::none_of(edge.copies.begin(), edge.copies.end(), [input](const ggml_pipeline_copy & c) { return c.src == input; })) {
++                    linear = false;
++                    break;
++                }
++            }
++        }
++    }
++    const bool trace = getenv("GGML_PIPELINE_TRACE") != nullptr;
++    if (trace) {
++        GGML_LOG_INFO("pipeline window: blocks=%zu splits=%d linear=%d\n", count, ranks, (int) linear);
++    }
++    if (!linear) {
++        for (size_t b = 0; b < count; ++b) {
++            auto status = ggml_backend_sched_compute_splits(plans[b], 0, plans[b]->n_splits);
++            ggml_backend_sched_synchronize(plans[b]);
++            if (status != GGML_STATUS_SUCCESS) {
++                return status;
++            }
++        }
++        return GGML_STATUS_SUCCESS;
++    }
++
++    // This guard is destroyed before edges, including on allocation failure.
++    struct stream_fence {
++        const std::vector<ggml_backend_t> & backends;
++        ~stream_fence() {
++            for (auto backend : backends) {
++                ggml_backend_synchronize(backend);
++            }
++        }
++    } fence{devices};
++    ggml_pipeline_queue queue(ranks, count, count);
++    for (size_t b = 0; b < count; ++b) {
++        queue.try_admit(b + 1, 1);
++    }
++    std::vector<ggml_pipeline_queue::task> waiting;
++    std::vector<ggml_pipeline_queue::output_row> outputs;
++    ggml_status status = GGML_STATUS_SUCCESS;
++    while (!queue.drained() && status == GGML_STATUS_SUCCESS) {
++        // Drain a ready downstream input before preparing another block on the producer.
++        // A synchronous auxiliary upload behind an outstanding RPC GET stalls the controller.
++        size_t observed;
++        {
++            std::lock_guard<std::mutex> lock(wakeup.mutex);
++            observed = wakeup.generation;
++        }
++        bool progress = false;
++        for (int r = ranks - 1; r >= 0; --r) {
++            if (std::any_of(waiting.begin(), waiting.end(), [r](const ggml_pipeline_queue::task & task) {
++                    return task.rank == static_cast<size_t>(r);
++                })) {
++                continue;
++            }
++            ggml_pipeline_queue::task t;
++            if (!queue.submit(r, t)) {
++                continue;
++            }
++            const size_t b = t.block - 1;
++            auto sched = plans[b];
++            std::vector<ggml_tensor *> sent;
++            if (r > 0) {
++                for (const auto & copy : edges[b * ranks + r - 1].copies) {
++                    ggml_backend_tensor_set_async(devices[r], copy.dst, ggml_backend_buffer_get_base(copy.host),
++                                                  0, ggml_nbytes(copy.dst));
++                    sent.push_back(copy.src);
++                }
++            }
++            const auto start = trace ? ggml_time_us() : 0;
++            status = ggml_backend_sched_compute_splits(sched, r, r + 1, &sent);
++            if (trace) {
++                GGML_LOG_INFO("pipeline submit: block=%zu rank=%d backend=%s start_us=%" PRId64 " end_us=%" PRId64 " staged=%zu\n",
++                              b, r, ggml_backend_name(devices[r]), start, ggml_time_us(), sent.size());
++            }
++            if (status != GGML_STATUS_SUCCESS) {
++                break;
++            }
++            queue.produced(t);
++            if (r + 1 < ranks && ggml_pipeline_stage_read(devices[r], edges[b * ranks + r], wakeup)) {
++                waiting.push_back(t);
++            } else {
++                queue.visible(t);
++                if (r + 1 == ranks) {
++                    // No caller-visible output is released until the backend fence below.
++                    queue.take_output(t.block, outputs);
++                    queue.release(t.block);
++                }
++            }
++            progress = true;
++        }
++        for (auto it = waiting.begin(); it != waiting.end();) {
++            auto & edge = edges[(it->block - 1) * ranks + it->rank];
++            bool ready;
++            {
++                std::lock_guard<std::mutex> lock(wakeup.mutex);
++                ready = edge.ready;
++            }
++            if (ready) {
++                edge.completed.get();
++                queue.visible(*it);
++                it = waiting.erase(it);
++                progress = true;
++            } else {
++                ++it;
++            }
++        }
++        if (!progress && !waiting.empty()) {
++            std::unique_lock<std::mutex> lock(wakeup.mutex);
++            wakeup.changed.wait(lock, [&] { return wakeup.generation != observed; });
++        }
++    }
++    return status;
++} catch (const std::bad_alloc &) {
++    return GGML_STATUS_ALLOC_FAILED;
++} catch (const std::system_error & e) {
++    GGML_LOG_ERROR("pipeline completion failed: %s\n", e.what());
++    return GGML_STATUS_FAILED;
++}
++
++#if defined(__linux__) && defined(__GNUC__)
++extern "C" bool myllama_rolling_tap_begin() __attribute__((weak));
++extern "C" void myllama_rolling_tap_end() __attribute__((weak));
++extern "C" bool myllama_rolling_tap_read(uint16_t *) __attribute__((weak));
++#endif
++// A block owns its graph arena and staging buffers until the final RPC GET replies.
++// All scheduling state has one owner. Completion workers only publish edge readiness.
++struct ggml_unified_driver;
++struct ggml_rolling_session {
++    std::shared_ptr<ggml_unified_driver> unified;
++    using pool_pair = std::array<std::vector<ggml_backend_buffer_t>,2>;
++    std::vector<pool_pair> retired_staging;
++    struct block {
++        ggml_backend_sched_t sched = nullptr;
++        int64_t admitted_us = 0;
++        ggml_pipeline_boundary edge[3];
++        ggml_tensor * marker = nullptr;
++        ggml_tensor * ids = nullptr;
++        ggml_tensor * logits = nullptr;
++        float * output = nullptr;
++        bool sampled = false;
++        uint32_t end = 0, rows = 0;
++        uint8_t ack = 0;
++
++    };
++    ggml_pipeline_wakeup wake;
++    std::vector<std::unique_ptr<block>> slots;
++    std::vector<ggml_backend_buffer_t> staging[2];
++    ggml_pipeline_queue queue;
++    size_t water, admitted = 0;
++    bool adaptive_water = false;
++    bool trace_water_gaps = getenv("MYLLAMA_WATER_TRACE") != nullptr;
++    int64_t rank0_ready_us = 0;
++    ggml_prefill_water water_times;
++    uint32_t admitted_rows = 0;
++    uint64_t pending[3] = {};
++    ggml_backend_t device[3] = {};
++    ggml_rolling_snapshot snapshot{};
++    ggml_status status = GGML_STATUS_SUCCESS;
++    bool trace = getenv("GGML_PIPELINE_TRACE") != nullptr;
++
++    ggml_rolling_session(size_t count, size_t w, size_t tokens)
++        : slots(count), queue(3, count, tokens), water(w) {}
++
++    ~ggml_rolling_session() {
++        unified.reset();
++        // Includes GETs queued before an error. Keep host targets alive through the fence.
++        for (auto d : device) { if (d) { ggml_backend_synchronize(d); } }
++        for (auto & pair:retired_staging) {for (auto & pool:pair) {for (auto buf:pool) {ggml_backend_buffer_free(buf);}}}
++        for (auto & pool:staging) {for (auto buf:pool) {ggml_backend_buffer_free(buf);}}
++    }
++
++    block & at(uint64_t id) { return *slots[(id-1)%slots.size()]; }
++
++    bool setup(block & b, ggml_backend_sched_t sched, ggml_tensor * ids, uint32_t rows, std::vector<ggml_backend_buffer_t> * pool=nullptr) {
++        if (!pool) {pool=staging;}
++        if (!sched || !sched->is_alloc || sched->callback_eval || sched->n_splits != 3) { return false; }
++        b.sched = sched;
++        for (int j = 0; j < 3; ++j) {
++            auto d = sched->backends[sched->splits[j].backend_id];
++            if (device[j] && device[j] != d) { return false; }
++            if (!device[j]) {device[j] = d;}
++        }
++        if (strncmp(ggml_backend_name(device[0]),"RPC",3) || strncmp(ggml_backend_name(device[1]),"CUDA",4) ||
++            strncmp(ggml_backend_name(device[2]),"RPC",3) || device[0] == device[2]) { return false; }
++        for (int j = 0; j < 2; ++j) {
++            if (!ggml_pipeline_prepare_boundary(sched,j,b.edge[j],&pool[j])) { return false; }
++            auto & split = sched->splits[j+1];
++            for (int k=0; k<split.n_inputs; ++k) {
++                auto * input = split.inputs[k];
++                auto buf = input->view_src ? input->view_src->buffer : input->buffer;
++                if (buf && !ggml_backend_buffer_is_host(buf) && ggml_backend_buffer_get_usage(buf)==GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++                    std::none_of(b.edge[j].copies.begin(),b.edge[j].copies.end(),[&](const ggml_pipeline_copy & copy){return copy.src==input;})) {
++                    return false;
++                }
++            }
++        }
++        auto & graph = sched->splits[2].graph;
++        for (int i=graph.n_nodes-1; i>=0; --i) {
++            auto node = graph.nodes[i];
++            if (node->buffer && node->data && ggml_nbytes(node) &&
++                ggml_backend_buffer_get_type(node->buffer)==ggml_backend_get_default_buffer_type(device[2])) {
++                b.marker=node;
++                break;
++            }
++        }
++        b.ids=ids;
++        b.rows=rows;
++        return b.marker != nullptr;
++    }
++
++    void finish(uint64_t id, int j) {
++        snapshot.completed[j]=id;
++        auto & b = at(id);
++        if (j==0 && b.edge[0].time_read) {
++            water_times.service.record(b.edge[0].ready_us-snapshot.started_us[0]);
++            rank0_ready_us=b.edge[0].ready_us;
++        }
++#if defined(__linux__) && defined(__GNUC__)
++        if (j==1 && b.sampled) {
++            uint16_t hist[256];
++            if (myllama_rolling_tap_read(hist)) {
++                std::copy(hist,hist+256,snapshot.histogram);
++                snapshot.sample_end=b.end;
++                snapshot.sample_rows=128;
++            }
++        }
++#endif
++        queue.visible({id,size_t(j)});
++        if (j==2) {
++            for (int edge=0;edge<2;++edge) {
++                for (auto & copy:b.edge[edge].copies) {
++                    auto & pool=retired_staging.empty() ? staging[edge] : retired_staging[(id-1)%slots.size()][edge];
++                    pool.push_back(copy.host);
++                    copy.host=nullptr;
++                }
++            }
++            std::vector<ggml_pipeline_queue::output_row> out;
++            queue.take_output(id,out);
++            queue.release(id);
++            slots[(id-1)%slots.size()].reset();
++        }
++    }
++
++    void submit_graph(ggml_pipeline_queue::task task) {
++        auto & b=at(task.block);
++        int j=int(task.rank);
++        std::vector<ggml_tensor *> staged;
++        if (j>0) {
++            for (auto & copy:b.edge[j-1].copies) {
++                ggml_backend_tensor_set_async(device[j],copy.dst,ggml_backend_buffer_get_base(copy.host),0,ggml_nbytes(copy.src));
++                staged.push_back(copy.src);
++            }
++        }
++        snapshot.started[j]=task.block;
++        snapshot.started_us[j]=ggml_time_us();
++        b.edge[j].time_read=(j==0 && (adaptive_water || trace_water_gaps));
++        if (j==0 && trace_water_gaps && rank0_ready_us>0) {
++            GGML_LOG_INFO("water gap: block=%zu supply_us=%" PRId64 " dispatch_us=%" PRId64 "\n",size_t(task.block),
++                    std::max<int64_t>(0,b.admitted_us-rank0_ready_us),
++                    snapshot.started_us[0]-std::max(b.admitted_us,rank0_ready_us));
++        }
++#if defined(__linux__) && defined(__GNUC__)
++        if (j==1 && b.ids && b.rows>=128 && myllama_rolling_tap_begin && myllama_rolling_tap_end && myllama_rolling_tap_read) {
++            b.sampled=myllama_rolling_tap_begin();
++        }
++#endif
++        status=ggml_backend_sched_compute_splits(b.sched,j,j+1,&staged,!getenv("MYLLAMA_ROLL_NATIVE_COPIES"));
++#if defined(__linux__) && defined(__GNUC__)
++        if (j==1 && b.sampled) {myllama_rolling_tap_end();}
++#endif
++        if (status!=GGML_STATUS_SUCCESS) {return;}
++        queue.produced(task);
++    }
++
++    ggml_status pump(bool drain) {
++        while (status==GGML_STATUS_SUCCESS) {
++            size_t generation;
++            { std::lock_guard<std::mutex> guard(wake.mutex); generation=wake.generation; }
++            bool progress=false;
++            // Publish completed producer reads before inspecting downstream ready queues.
++            // Otherwise room() can return to expensive graph preparation with rank 1 idle.
++            for (int j=2;j>=0;--j) {
++                if (pending[j]) {
++                    auto & edge=at(pending[j]).edge[j];
++                    { std::lock_guard<std::mutex> guard(wake.mutex); if (!edge.ready) { continue; } }
++                    edge.completed.get();
++                    finish(pending[j],j);
++                    pending[j]=0;
++                    progress=true;
++                }
++            }
++            for (int j=2;j>=0;--j) {
++                if (pending[j]) {continue;}
++                ggml_pipeline_queue::task task;
++                if (!queue.submit(j,task)) {continue;}
++                auto & b=at(task.block);
++                submit_graph(task);
++                if (status!=GGML_STATUS_SUCCESS) {return status;}
++                bool async;
++                if (j==2) {
++                    if (b.output) {
++                        ggml_backend_tensor_get_async(device[j],b.logits,b.output,0,ggml_nbytes(b.logits));
++                    }
++                    ggml_backend_tensor_get_async(device[j],b.marker,&b.ack,0,1);
++                    async=ggml_pipeline_mark_read(device[j],b.edge[j],wake);
++                } else {
++                    async=ggml_pipeline_stage_read(device[j],b.edge[j],wake);
++                }
++                if (async) { pending[j]=task.block; } else { finish(task.block,j); }
++                if (trace) {
++                    GGML_LOG_INFO("rolling submit: block=%zu rank=%d start_us=%" PRId64 "\n",size_t(task.block),j,snapshot.started_us[j]);
++                }
++                progress=true;
++            }
++            if (queue.drained() || (!drain && !slots[admitted%slots.size()] && admitted-snapshot.started[0]<water)) {break;}
++            if (!progress) {
++                std::unique_lock<std::mutex> lock(wake.mutex);
++                wake.changed.wait(lock,[&]{return wake.generation!=generation;});
++            }
++        }
++        return status;
++    }
++};
++
++#include "ggml-unified-prefill.inc"
++
++ggml_rolling_session * ggml_rolling_new(size_t slots,size_t water,size_t tokens) try {
++    if (slots<2 || slots>8 || water==0 || water>=slots || !tokens) {return nullptr;}
++    return new ggml_rolling_session(slots,water,tokens);
++} catch (const std::bad_alloc &) {return nullptr;}
++
++size_t ggml_rolling_adapt_water(ggml_rolling_session * s,int64_t prepare_us) {
++    return ggml_rolling_adapt_water_floor(s,prepare_us,1);
++}
++
++size_t ggml_rolling_adapt_water_floor(ggml_rolling_session * s,int64_t prepare_us,size_t minimum) {
++    if (s->unified) {return s->water;}
++    s->adaptive_water=true;
++    s->water_times.prepare.record(prepare_us);
++    const auto old=s->water;
++    const size_t maximum=s->slots.size()-1;
++    s->water=std::max(std::min(minimum,maximum),s->water_times.choose(old,maximum));
++    if (s->trace) {
++        GGML_LOG_INFO("adaptive water: block=%zu before=%zu after=%zu host90_us=%" PRId64 " rank25_us=%" PRId64 " floor=%zu\n",
++                s->admitted,old,s->water,s->water_times.prepare.percentile(9,10),s->water_times.service.percentile(1,4),minimum);
++    }
++    return s->water;
++}
++
++ggml_status ggml_rolling_room(ggml_rolling_session * s,ggml_rolling_snapshot * snap) try {
++    if (s->unified) {return s->unified->reserve(snap);}
++    auto status=s->pump(false);
++    *snap=s->snapshot;
++    return status;
++} catch (const std::bad_alloc &) {return GGML_STATUS_ALLOC_FAILED;}
++
++ggml_status ggml_rolling_push(ggml_rolling_session * s,ggml_backend_sched_t plan,ggml_tensor * ids,
++        uint32_t end,uint32_t rows,ggml_tensor * logits,float * output) try {
++    if (s->unified) {return s->unified->publish(plan,ids,end,rows,logits,output);}
++    size_t index=s->admitted%s->slots.size();
++    if (!rows || uint64_t(s->admitted_rows)+rows!=end || s->slots[index] || s->admitted-s->snapshot.started[0]>=s->water) {
++        return GGML_STATUS_FAILED;
++    }
++    auto b=std::make_unique<ggml_rolling_session::block>();
++    if (!s->setup(*b,plan,ids,rows)) {return GGML_STATUS_FAILED;}
++    if (output && (!logits || ggml_backend_sched_get_tensor_backend(plan,logits)!=s->device[2])) {return GGML_STATUS_FAILED;}
++    b->logits=logits;
++    b->output=output;
++    if (s->queue.try_admit(s->admitted+1,rows)!=ggml_pipeline_queue::admission::accepted) {return GGML_STATUS_FAILED;}
++    b->end=end;
++    s->slots[index]=std::move(b);
++    if (s->trace_water_gaps) {s->slots[index]->admitted_us=ggml_time_us();}
++    s->admitted_rows=end;
++    ++s->admitted;
++    return GGML_STATUS_SUCCESS;
++} catch (const std::bad_alloc &) {return GGML_STATUS_ALLOC_FAILED;}
++
++ggml_status ggml_rolling_drain(ggml_rolling_session * s) try {
++    if (s->unified) {return s->unified->drain();}
++    return s->pump(true);
++} catch (const std::bad_alloc &) {return GGML_STATUS_ALLOC_FAILED;}
++void ggml_rolling_free(ggml_rolling_session * s) {delete s;}
++
+ ggml_backend_sched_t ggml_backend_sched_new(
+         ggml_backend_t * backends,
+         ggml_backend_buffer_type_t * bufts,
+@@ -2466,6 +3105,26 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
+     return true;
+ }
+ 
++bool ggml_backend_sched_inherit_layout(ggml_backend_sched_t dst, ggml_backend_sched_t previous) {
++    if (dst == previous) { return true; }
++    if (dst->hash_set.size != previous->hash_set.size || dst->n_copies != previous->n_copies ||
++        dst->n_backends != previous->n_backends) { return false; }
++    if (!ggml_gallocr_inherit_layout(dst->galloc,previous->galloc)) { return false; }
++    std::copy_n(previous->node_backend_ids,previous->graph.n_nodes,dst->node_backend_ids);
++    std::copy_n(previous->leaf_backend_ids,previous->graph.n_leafs,dst->leaf_backend_ids);
++    dst->graph_size=previous->graph_size;
++    return true;
++}
++
++bool ggml_backend_sched_alloc_retired(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
++    struct guard {
++        ggml_backend_sched_t s;
++        ~guard() { s->retired_arena=false; }
++    } reset{sched};
++    sched->retired_arena=true;
++    return ggml_backend_sched_alloc_graph(sched,graph);
++}
++
+ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+     enum ggml_status err = ggml_backend_sched_graph_compute_async(sched, graph);
+     ggml_backend_sched_synchronize(sched);
+@@ -2484,7 +3143,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
+         }
+     }
+ 
+-    return ggml_backend_sched_compute_splits(sched);
++    return ggml_backend_sched_compute_splits(sched, 0, sched->n_splits);
+ }
+ 
+ void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index e4a84cb..eaafcb5 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -4,6 +4,7 @@
+ #include "ggml-cpp.h"
+ #include "transport.h"
+ #include "log.h"
++#include "mask-rows.h"
+ 
+ #include <array>
+ #include <chrono>
+@@ -127,6 +128,7 @@ struct rpc_msg_hello_req {
+ 
+ // server feature flags in rpc_msg_hello_rsp::flags
+ enum rpc_dispatcher_flags : uint8_t {
++    RPC_DISPATCHER_FLAGS_MASK_ROWS = 1 << 1,
+     RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH = 1 << 0, // client should try SET_TENSOR_HASH before sending tensor data
+ };
+ 
+@@ -532,6 +534,7 @@ public:
+     bool start(const std::string & endpoint);
+     void work();
+ 
++    bool supports_mask_rows() const { return flags & RPC_DISPATCHER_FLAGS_MASK_ROWS; }
+     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+ 
+     ~rpc_dispatcher();
+@@ -1174,8 +1177,32 @@ static void ggml_backend_rpc_free(ggml_backend_t backend) {
+     delete backend;
+ }
+ 
++// A causal mask often consists of a zero prefix and negative infinity in each
++// row. Verify the actual bit pattern before replacing a row by its prefix length.
++static constexpr uint8_t rpc_mask_rows = 2;
++static constexpr size_t rpc_max_mask_bytes = 32 * 1024 * 1024;
++static bool rpc_send_mask_rows(ggml_backend_rpc_context * ctx, const ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
++    if (!ctx->dispatcher->supports_mask_rows() || offset || size < 65536 || size > rpc_max_mask_bytes ||
++        !strstr(tensor->name, "mask") || !ggml_is_contiguous(tensor) || tensor->ne[0] < 32 ||
++        (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) || size != ggml_nbytes(tensor)) {
++        return false;
++    }
++    size_t cols = tensor->ne[0], rows = ggml_nrows(tensor);
++    std::vector<uint32_t> limits;
++    bool ok = tensor->type == GGML_TYPE_F16 ?
++        rpc_pack_mask<uint16_t>(data, rows, cols, 0xfc00u, limits) :
++        rpc_pack_mask<uint32_t>(data, rows, cols, 0xff800000u, limits);
++    if (!ok) { return false; }
++    size_t bytes;
++    auto msg = serialize_set_tensor(serialize_tensor(tensor), rpc_mask_rows, 0, limits.data(),
++                                    limits.size()*sizeof(uint32_t), bytes);
++    ctx->dispatcher->send_async(RPC_CMD_SET_TENSOR, msg, bytes);
++    return true;
++}
++
+ static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+     ggml_backend_rpc_context * ctx = (ggml_backend_rpc_context *)backend->context;
++    if (rpc_send_mask_rows(ctx, tensor, data, offset, size)) { return; }
+     rpc_tensor rpc_tensor = serialize_tensor(tensor);
+     uint8_t cache_flag = 0;
+     LOG_DBG2("[%s] tensor: %s, offset: %zu, size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(), offset,
+@@ -1360,6 +1387,15 @@ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, u
+     }
+     size_t alignment = get_alignment(dispatcher, device);
+     size_t max_size = get_max_size(dispatcher, device);
++    // Small UMA boards can run out of contiguous device memory on multi-GiB
++    // reservations. Keep individual tensors intact; bound groups at load time.
++    if (const char * cap = getenv("GGML_RPC_BUFFER_MAX_MIB")) {
++        char * end = nullptr;
++        auto mib = strtoull(cap, &end, 10);
++        if (end != cap && !*end && mib && mib <= SIZE_MAX / (1024*1024)) {
++            max_size = std::min(max_size, size_t(mib)*1024*1024);
++        }
++    }
+     ggml_backend_rpc_buffer_type_context * buft_ctx = new ggml_backend_rpc_buffer_type_context {
+         /* .endpoint  = */ endpoint,
+         /* .device    = */ device,
+@@ -1511,7 +1547,7 @@ void rpc_server::hello(rpc_msg_hello_rsp & response) {
+     response.major = RPC_PROTO_MAJOR_VERSION;
+     response.minor = RPC_PROTO_MINOR_VERSION;
+     response.patch = RPC_PROTO_PATCH_VERSION;
+-    response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
++    response.flags = RPC_DISPATCHER_FLAGS_MASK_ROWS | (cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0);
+     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
+ }
+ 
+@@ -1753,7 +1789,7 @@ ggml_tensor * rpc_server::deserialize_tensor(struct ggml_context * ctx, const rp
+ 
+ 
+ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+-    sync_all_backends();
++    // Receive into host scratch while the preceding graph runs. Fence before writing the device.
+     // serialization format: | rpc_tensor | cache_flag (1 byte) | offset (8 bytes) | data (size bytes) |
+     // only the header is read here, the data is streamed from the socket below
+     uint8_t  cache_flag;
+@@ -1766,7 +1802,8 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+     const rpc_tensor * in_tensor = (const rpc_tensor *)header;
+     memcpy(&cache_flag, header + sizeof(rpc_tensor), sizeof(cache_flag));
+     memcpy(&offset,     header + sizeof(rpc_tensor) + sizeof(cache_flag), sizeof(offset));
+-    const size_t size = input_size - header_size;
++    const size_t wire_size = input_size - header_size;
++    size_t size = wire_size;
+ 
+     struct ggml_init_params params {
+         /*.mem_size   =*/ ggml_tensor_overhead(),
+@@ -1797,6 +1834,36 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+         }
+     }
+ 
++    if (cache_flag == rpc_mask_rows) {
++        if (offset || (tensor->type != GGML_TYPE_F16 && tensor->type != GGML_TYPE_F32) ||
++            tensor->ne[0] < 32 || tensor->ne[0] > int64_t(rpc_max_mask_bytes) || !wire_size ||
++            wire_size % sizeof(uint32_t) || wire_size > rpc_max_mask_bytes / 16) {
++            return false;
++        }
++        size_t width = ggml_type_size(tensor->type), cols = tensor->ne[0], rows = wire_size / sizeof(uint32_t);
++        if (rows > rpc_max_mask_bytes / width / cols) { return false; }
++        size_t tensor_rows = 1;
++        for (int d = 1; d < GGML_MAX_DIMS; ++d) {
++            if (tensor->ne[d] < 1 || size_t(tensor->ne[d]) > rows / tensor_rows) { return false; }
++            tensor_rows *= size_t(tensor->ne[d]);
++        }
++        if (tensor_rows != rows || !ggml_is_contiguous(tensor)) { return false; }
++        size = rows * cols * width;
++        auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(tensor->buffer));
++        size_t capacity = ggml_backend_buffer_get_size(tensor->buffer);
++        if (in_tensor->data < base || in_tensor->data - base > capacity ||
++            size > capacity - (in_tensor->data - base) || size != ggml_nbytes(tensor)) { return false; }
++        std::vector<uint32_t> limits(rows);
++        if (!sock->recv_data(limits.data(), wire_size)) { return false; }
++        set_tensor_buf.resize(size);
++        bool ok = width == 2 ? rpc_unpack_mask<uint16_t>(limits, cols, 0xfc00u, set_tensor_buf.data()) :
++                               rpc_unpack_mask<uint32_t>(limits, cols, 0xff800000u, set_tensor_buf.data());
++        if (!ok) { return false; }
++        sync_all_backends();
++        ggml_backend_tensor_set(tensor, set_tensor_buf.data(), 0, size);
++        return true;
++    }
++    if (cache_flag > 1) { return false; }
+     if (cache_dir && cache_flag) {
+         // the whole data is needed to compute the hash
+         std::vector<uint8_t> data(size);
+@@ -1811,6 +1878,7 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+         std::ofstream ofs(cache_file, std::ios::binary);
+         ofs.write((const char *)data.data(), size);
+         LOG_INFO("[%s] saved to '%s'\n", __func__, cache_file.string().c_str());
++        sync_all_backends();
+         ggml_backend_tensor_set(tensor, data.data(), offset, size);
+         return true;
+     }
+@@ -1825,6 +1893,7 @@ bool rpc_server::set_tensor(socket_ptr sock, uint64_t input_size) {
+         if (!sock->recv_data(set_tensor_buf.data(), n)) {
+             return false;
+         }
++        if (done == 0) { sync_all_backends(); }
+         ggml_backend_tensor_set(tensor, set_tensor_buf.data(), offset + done, n);
+         done += n;
+     }
+diff --git a/include/llama.h b/include/llama.h
+index 3b2baa3..dbaa57d 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1115,6 +1115,9 @@ extern "C" {
+     LLAMA_API bool llama_get_causal_attn(const struct llama_context * ctx);
+ 
+     // Set abort callback
++    // 0 selects legacy scheduling, 2 through 8 enable bounded distributed prefill.
++    LLAMA_API bool llama_set_rpc_prefill_window(struct llama_context * ctx, uint32_t window);
++
+     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+ 
+     // Wait until all computations are finished
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 969989a..5d23436 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1,4 +1,21 @@
+ #include "llama-context.h"
++#include "llama-chunk-memory.h"
++#include "llama-chunk-plan.h"
++#include "ggml-pipeline-scratch.h"
++#include "llama-rolling-plan.h"
++#include "llama-prefill-executor-policy.h"
++#if defined(MYLLAMA_LEGACY_GGML_ABI)
++#pragma weak ggml_backend_sched_alloc_retired
++#pragma weak ggml_backend_sched_inherit_layout
++#pragma weak ggml_unified_new
++#pragma weak ggml_rolling_new
++#pragma weak ggml_rolling_room
++#pragma weak ggml_rolling_adapt_water
++#pragma weak ggml_rolling_adapt_water_floor
++#pragma weak ggml_rolling_push
++#pragma weak ggml_rolling_drain
++#pragma weak ggml_rolling_free
++#endif
+ 
+ #include "ggml.h"
+ #include "llama-arch.h"
+@@ -23,6 +40,12 @@
+ #include <string>
+ #include <unordered_map>
+ 
++#if defined(__linux__) && defined(__GNUC__)
++// Optional host-rank telemetry supplied by the Jetson profiling overlay.
++extern "C" void myllama_v4_route_begin() __attribute__((weak));
++extern "C" int  myllama_v4_route_read() __attribute__((weak));
++#endif
++
+ //
+ // llama_context
+ //
+@@ -805,6 +828,7 @@ void llama_context::sched_reserve() {
+ 
+     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
+ 
++    pipeline_arenas = {};
+     gf_res_prev_active = nullptr;
+ 
+     gf_res_reserve->set_max_nodes(max_nodes);
+@@ -1814,37 +1838,38 @@ bool llama_context::set_adapter_cvec(
+     return res;
+ }
+ 
+-llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+-    if (mctx && !mctx->apply()) {
++llm_graph_result * llama_context::prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype,
++        llama_memory_context_i * mctx, ggml_status & ret, ggml_backend_sched_t plan,
++        llm_graph_result * res, llm_graph_result *& active, bool fence_reuse, bool apply_memory, bool require_host_inputs, bool retired) {
++    if (apply_memory && mctx && !mctx->apply()) {
+         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+         ret = GGML_STATUS_FAILED;
+         return nullptr;
+     }
+ 
+-    auto * res = get_gf_res_prev();
+     auto * gf  = res->get_gf();
+ 
+     // the new graph parameters
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+-    const auto gparams = graph_params(res, ubatch, mctx, gtype);
++    const auto gparams = graph_params(res, ubatch, mctx, gtype, plan);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    if (!graph_reuse_disable && active == res && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         // with pipeline parallelism, the previous graph_compute_async may still be running
+         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
+         // that the previous compute is still reading.
+-        if (cparams.pipeline_parallel) {
+-            ggml_backend_sched_synchronize(sched.get());
++        if (fence_reuse) {
++            ggml_backend_sched_synchronize(plan);
+         }
+ 
+         n_reused++;
+     } else {
+-        gf_res_prev_active = nullptr;
++        active = nullptr;
+         res->reset();
+ 
+-        ggml_backend_sched_reset(sched.get());
+-        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
++        ggml_backend_sched_reset(plan);
++        ggml_backend_sched_set_eval_callback(plan, cparams.cb_eval, cparams.cb_eval_user_data);
+ 
+         //const auto t_start_us = ggml_time_us();
+ 
+@@ -1858,13 +1883,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             return nullptr;
+         }
+ 
+-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
++        if (!(retired ? ggml_backend_sched_alloc_retired(plan,gf) : ggml_backend_sched_alloc_graph(plan,gf))) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             ret = GGML_STATUS_ALLOC_FAILED;
+             return nullptr;
+         }
+ 
+-        gf_res_prev_active = res;
++        active = res;
++    }
++
++    if (require_host_inputs && !ggml_backend_sched_pipeline_inputs_on_host(gf)) {
++        // Do not set_inputs into accelerator scratch reserved for another block.
++        ret = GGML_STATUS_ALLOC_FAILED;
++        return nullptr;
+     }
+ 
+     // set the input data for the input tensors
+@@ -1877,6 +1908,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+     }
+ 
++    ret = GGML_STATUS_SUCCESS;
++    return res;
++}
++
++llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
++    auto * res = prepare_ubatch(ubatch, gtype, mctx, ret, sched.get(),
++                                get_gf_res_prev(), gf_res_prev_active, cparams.pipeline_parallel);
++    if (!res) {
++        return nullptr;
++    }
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+@@ -2207,6 +2248,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         }
+     }
+ 
++    const int64_t v4_enter = getenv("MYLLAMA_V4_BREAKDOWN") ? ggml_time_us() : 0;
+     if (!balloc->init(batch_inp, vocab, output_all)) {
+         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
+         return -1;
+@@ -2214,6 +2256,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+     const uint32_t n_outputs_all = balloc->get_n_outputs();
++    const int64_t v4_after_init = v4_enter ? ggml_time_us() : 0;
+ 
+     if (output_all) {
+         // require that all tokens are output
+@@ -2251,9 +2294,229 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+     memory_update(false);
+ 
+     llama_memory_context_ptr mctx;
+-
++    if (v4_enter && n_tokens_all > 1) {
++        LLAMA_LOG_INFO("v4 prepare: batch_init_ms=%.3f reserve_update_ms=%.3f\n",
++                (v4_after_init-v4_enter)/1000.0, (ggml_time_us()-v4_after_init)/1000.0);
++    }
++
++    const bool rpc_topology = rpc_prefill_window && model.split_mode() == LLAMA_SPLIT_MODE_LAYER &&
++        model.n_gpu_layers() > model.hparams.n_layer_all && cparams.offload_kqv &&
++        cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && cparams.causal_attn && !cparams.training &&
++        !has_samplers && !cparams.cb_eval && !cparams.embeddings &&
++        !cparams.embeddings_nextn && !layer_inp_dev && !cparams.ctx_other && !cparams.ctx_state_src &&
++        !moe_cache && !batch_inp.n_embd &&
++        std::none_of(cparams.embeddings_layer_inp.begin(), cparams.embeddings_layer_inp.end(), [](bool v) { return v; });
++    llama_chunk_plan planner(cparams.n_ubatch, rpc_prefill_window, n_tokens_all);
++    const bool window_eligible=rpc_topology && cparams.n_seq_max==1 && n_outputs_all<=1;
++    llama_rolling_plan roll;
++    ggml_rolling_snapshot roll_state{};
++    pipeline_arena extra_arena;
++    std::unique_ptr<ggml_rolling_session,decltype(&ggml_rolling_free)> stream(nullptr,ggml_rolling_free);
++    const char * rolling_file=getenv("MYLLAMA_ROLL_PROFILE");
++    const char * unified_mode=getenv("MYLLAMA_UNIFIED_MODE");
++    const bool unified=unified_mode && !getenv("MYLLAMA_ROLL_SAMPLE") &&
++        !getenv("MYLLAMA_ROLL_ORDERED") && !getenv("MYLLAMA_ROLL_NATIVE_REFERENCE");
++    bool batch_prepare=unified && strcmp(unified_mode,"window")==0;
++    roll.queued_dispatch=unified;
++    if (unified && !batch_prepare && strcmp(unified_mode,"rolling") && strcmp(unified_mode,"auto")) {return -1;}
++    unsigned arena_count=rpc_prefill_window ? rpc_prefill_window-1 : 0;
++    std::string unified_replay;
++    const bool adaptive_water=!unified && getenv("MYLLAMA_ROLL_ADAPT_WATER")!=nullptr;
++    roll.layout_water=adaptive_water && getenv("MYLLAMA_ROLL_SHAPE_WATER") && !getenv("MYLLAMA_ROLL_SAMPLE");
++#if defined(MYLLAMA_LEGACY_GGML_ABI)
++    if (rolling_file && (!ggml_rolling_new || (unified && !ggml_unified_new) || (adaptive_water && !ggml_rolling_adapt_water) ||
++                (roll.layout_water && !ggml_rolling_adapt_water_floor))) {
++        LLAMA_LOG_ERROR("%s: rolling profile requires the rolling ggml-base library\n",__func__);
++        return -1;
++    }
++#endif
++    std::vector<uint32_t> window_sizes;
++    llama_memory_hybrid * hybrid = nullptr;
++    const char * profile = getenv("MYLLAMA_V4_PROFILE");
++    const char * replay  = getenv("MYLLAMA_V4_REPLAY");
++    uint32_t window_prefix = 0;
++    int64_t window_started = 0;
++    std::map<llama_seq_id,llama_pos> original_end, next_position;
++    std::map<llama_seq_id,std::vector<uint8_t>> recurrent_checkpoint;
++    bool rolling_eligible=rolling_file && rpc_topology && !getenv("GGML_PIPELINE_SERIAL") &&
++        model.arch==LLM_ARCH_QWEN35MOE && cparams.n_rs_seq==0 && n_tokens_all>=2;
++    if (rolling_eligible && unified) {
++        arena_count=rpc_prefill_window;
++        if (const char * p=getenv("MYLLAMA_UNIFIED_P")) {arena_count=std::strtoul(p,nullptr,10);}
++        if (arena_count<2 || arena_count>rpc_prefill_window || arena_count>8) {return -1;}
++    }
++    if (rolling_eligible) {
++        unsigned end=n_tokens_all;
++        roll.stop_at.resize(end); roll.position.resize(end); roll.sequence.resize(end);
++        for (unsigned i=0;i<n_tokens_all;++i) {
++            const auto & tok=batch_inp.tokens[i];
++            const llama_seq_id id=tok.seq_ids.empty()?0:*tok.seq_ids.begin();
++            if (tok.seq_ids.size()>1 || tok.has_embd || tok.embd_row>=0 || tok.state_row>=0) {rolling_eligible=false;break;}
++            if (!original_end.count(id)) {original_end[id]=memory->seq_pos_max(id);next_position[id]=original_end[id]+1;}
++            if (tok.pos[0]!=next_position[id]++) {rolling_eligible=false;break;}
++            roll.position[i]=tok.pos[0];roll.sequence[i]=id;
++        }
++        for (unsigned i=n_tokens_all;rolling_eligible && i-->0;) {
++            if (i+1<n_tokens_all && roll.sequence[i]!=roll.sequence[i+1]) {end=i+1;}
++            roll.stop_at[i]=end;
++        }
++    }
++    const bool legacy_eligible=(profile || replay) && window_eligible && memory->seq_pos_max(0)<0 &&
++        std::all_of(batch_inp.tokens.begin(), batch_inp.tokens.end(), [](const auto & tok) {
++            return !tok.has_embd && tok.embd_row < 0 && tok.state_row < 0 &&
++                    (tok.seq_ids.empty() || (tok.seq_ids.size() == 1 && tok.seq_ids.count(0)));
++        }) && (n_outputs_all==0 || batch_inp.tokens.back().output);
++    if ((rolling_eligible || ((profile || replay) && legacy_eligible)) && rpc_prefill_window >= 2 &&
++        model.arch==LLM_ARCH_QWEN35MOE && cparams.n_rs_seq==0 && n_tokens_all>=2) {
++        hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
++        planner.feedback = getenv("MYLLAMA_V4_FEEDBACK") != nullptr;
++        if (rolling_eligible && hybrid) {
++            if (const char * h=getenv("MYLLAMA_ROLL_H")) {roll.horizon=std::strtoul(h,nullptr,10);}
++            if (const char * q=getenv("MYLLAMA_ROLL_Q")) {roll.water=std::strtoul(q,nullptr,10);}
++            if (adaptive_water && rpc_prefill_window>=3) {
++                roll.water=std::clamp<uint32_t>(roll.water,1,rpc_prefill_window-2);
++            }
++            roll.sample=getenv("MYLLAMA_ROLL_SAMPLE")!=nullptr;
++            roll.control=roll.sample && getenv("MYLLAMA_ROLL_CONTROL")!=nullptr;
++            if (!roll.load(rolling_file,n_tokens_all,cparams.n_ubatch,rpc_prefill_window,cparams.n_ctx,cparams.n_batch,unified ? arena_count : 0)) {
++                LLAMA_LOG_ERROR("%s: invalid rolling profile or queue parameters\n",__func__);
++                return -1;
++            }
++            const char * policy_file = getenv("MYLLAMA_ROLL_EXEC_POLICY");
++            const bool general=getenv("MYLLAMA_PREFILL_GENERAL")!=nullptr;
++            if ((general || policy_file) && !roll.sample && !replay && window_eligible && original_end.size() == 1 &&
++                    original_end.begin()->first == 0 && original_end.begin()->second < 0 && roll.position.front() == 0 &&
++                    (n_outputs_all == 0 || batch_inp.tokens.back().output)) {
++                llama_prefill_executor_policy policy;
++                if (general) {
++                    policy.low=2;
++                    policy.high=cparams.n_batch;
++                    policy.max_blocks=rpc_prefill_window;
++                    policy.align=std::min(32u,cparams.n_ubatch);
++                    policy.spill_rows=uint32_t(uint64_t(cparams.n_ubatch)*416/1024);
++                    policy.short_batch.path="window";
++                    policy.long_batch={"rolling",roll.horizon,roll.water};
++                } else if (!policy.load(policy_file,cparams.n_ubatch,rpc_prefill_window,cparams.n_ctx,cparams.n_batch)) {
++                    LLAMA_LOG_ERROR("%s: invalid prefill executor policy\n",__func__);
++                    return -1;
++                }
++                if (n_tokens_all >= policy.low && n_tokens_all <= policy.high) {
++                    const bool small = n_tokens_all <= uint64_t(policy.max_blocks)*cparams.n_ubatch;
++                    const uint64_t capacity = uint64_t(rpc_prefill_window)*cparams.n_ubatch;
++                    const bool fits = n_tokens_all <= capacity;
++                    const bool spill = !fits && n_tokens_all-capacity <= policy.spill_rows;
++                    const auto & action = small ? policy.short_batch : (fits ? policy.middle_batch : policy.long_batch);
++                    if (spill) {
++                        planner.waves.emplace_back(rpc_prefill_window,cparams.n_ubatch);
++                        planner.waves.push_back({uint32_t(n_tokens_all-capacity)});
++                    } else if (action.path == "window") {
++                        auto sizes = policy.one_window(n_tokens_all,cparams.n_ubatch,
++                                small ? policy.max_blocks : rpc_prefill_window,roll.rank,general);
++                        const char * small_file=getenv("MYLLAMA_PREFILL_SMALL_PROFILE");
++                        if (general && small_file && n_tokens_all<=uint64_t(rpc_prefill_window)*256) {
++                            auto corrected=policy.small_window(n_tokens_all,cparams.n_ubatch,rpc_prefill_window,roll.rank,small_file);
++                            if (corrected.empty()) {LLAMA_LOG_ERROR("%s: invalid small-chunk cost profile\n",__func__);return -1;}
++                            if (*std::max_element(corrected.begin(),corrected.end())<=256) {sizes=std::move(corrected);}
++                        }
++                        if (general && sizes.size()==1) {
++                            rolling_eligible=false;
++                            profile=nullptr;
++                        } else if (!sizes.empty()) { planner.waves.push_back(std::move(sizes)); }
++                    } else if (action.path == "legacy") {
++                        const char * wave_file = getenv("MYLLAMA_ROLL_WAVE_PROFILE");
++                        if (!planner.load(wave_file,nullptr,cparams.n_ctx,cparams.n_batch) || planner.waves.empty()) {
++                            LLAMA_LOG_ERROR("%s: invalid wave profile for adaptive prefill\n",__func__);
++                            return -1;
++                        }
++                    } else {
++                        roll.horizon = action.horizon;
++                        roll.water = action.water;
++                    }
++                    if (!planner.waves.empty()) {
++                        if (unified) {
++                            for (const auto & wave:planner.waves) {
++                                for (unsigned c:wave) {
++                                    if (!unified_replay.empty()) {unified_replay+=',';}
++                                    unified_replay+=std::to_string(c);
++                                }
++                            }
++                            replay=unified_replay.c_str();
++                            if (!strcmp(unified_mode,"auto")) {batch_prepare=true;}
++                        } else {
++                            window_sizes = planner.next(0);
++                            window_started = ggml_time_us();
++                            rolling_eligible = false;
++                        }
++                    }
++                    if (getenv("GGML_PIPELINE_TRACE")) {
++                        LLAMA_LOG_INFO("adaptive prefill: tokens=%u path=%s H=%u Q=%u\n",n_tokens_all,
++                                spill ? "spill" : (rolling_eligible ? "rolling" :
++                                (window_sizes.empty() ? "native" : action.path.c_str())),roll.horizon,roll.water);
++                    }
++                }
++            }
++        }
++        if (rolling_eligible && hybrid) {
++            if (replay && !planner.load(nullptr,replay,cparams.n_ctx,cparams.n_batch)) {return -1;}
++            if (replay) {
++                unsigned p=0;
++                for (unsigned c:planner.replay) {
++                    if (c>roll.stop_at[p]-p) {return -1;}
++                    p+=c;
++                }
++            }
++            synchronize();
++            for (const auto & entry:original_end) {
++                if (entry.second<0) {continue;}
++                const auto bytes=state_seq_get_size(entry.first,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++                if (!bytes) {return -2;}
++                auto & saved=recurrent_checkpoint[entry.first];
++                try {saved.resize(bytes);} catch (const std::bad_alloc &) {return -2;}
++                if (state_seq_get_data(entry.first,saved.data(),bytes,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)!=bytes) {return -2;}
++            }
++            if (unified) {
++                graph_set_threads(true);
++                stream.reset(ggml_unified_new(arena_count,roll.water,cparams.n_ubatch,batch_prepare));
++            } else {
++                stream.reset(ggml_rolling_new(arena_count,roll.water,arena_count*size_t(cparams.n_ubatch)));
++            }
++            if (!stream || (unified && ggml_rolling_room(stream.get(),&roll_state)!=GGML_STATUS_SUCCESS)) {return -2;}
++            window_sizes={replay ? planner.replay.front() : roll.next(0,roll_state,ggml_time_us())};
++            window_started=ggml_time_us();
++        } else if (window_sizes.empty() && hybrid && planner.load(profile, replay, cparams.n_ctx, cparams.n_batch)) {
++            window_started = ggml_time_us();
++            window_sizes = planner.next(0);
++        }
++        if (window_sizes.empty() && (profile || replay || rolling_eligible)) {
++            LLAMA_LOG_WARN("v4 chunk plan unavailable at reserve=%u tokens=%u; using fixed chunks\n", cparams.n_ubatch, n_tokens_all);
++        }
++    }
++    const bool planned = !window_sizes.empty();
++    const bool native_chunk_reference=stream && getenv("MYLLAMA_ROLL_NATIVE_REFERENCE");
++#if defined(__linux__) && defined(__GNUC__)
++    const bool route_sample = planned && myllama_v4_route_begin && myllama_v4_route_read && getenv("MYLLAMA_V4_SAMPLE");
++#endif
++    auto prepare_window = [&]() -> llama_memory_context_ptr {
++#if defined(__linux__) && defined(__GNUC__)
++        if (route_sample) { myllama_v4_route_begin(); }
++#endif
++        std::vector<llama_ubatch> chunks;
++        for (uint32_t size : window_sizes) {
++            auto chunk = stream ? balloc->split_seq(size) : balloc->split_equal(size, false, 0);
++            if (chunk.n_tokens != size) {
++                return nullptr;
++            }
++            chunks.push_back(std::move(chunk));
++        }
++        return llama_prepare_hybrid_chunks(*hybrid, std::move(chunks));
++    };
+     while (true) {
+-        mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++        if (planned) {
++            balloc->split_reset();
++            mctx = prepare_window();
++        } else {
++            mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
++        }
+         if (!mctx) {
+             return -2;
+         }
+@@ -2343,6 +2606,87 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+     }
+ 
++    // Explicit tensor placement disables legacy copy rotation. Rank queues can still
++    // use a single-copy plan: each block owns its graph and host inputs, and the
++    // executor checks the actual split topology before overlapping any devices.
++    bool pipeline = window_eligible && !write_h_nextn && (planned || n_tokens_all > cparams.n_ubatch);
++    const auto & first_block = mctx->get_ubatch();
++    const llama_seq_id seq = pipeline && first_block.n_seqs_unq == 1 && first_block.seq_id_unq ? first_block.seq_id_unq[0] : -1;
++    if (pipeline) {
++        pipeline = seq >= 0 && memory->seq_pos_max(seq) < 0 &&
++            std::all_of(batch_inp.tokens.begin(), batch_inp.tokens.end(), [seq](const llama_batch_ext::token & tok) {
++                return !tok.has_embd && tok.embd_row < 0 && tok.state_row < 0 &&
++                       (tok.seq_ids.empty() || (tok.seq_ids.size() == 1 && tok.seq_ids.count(seq)));
++            });
++    }
++    if (rpc_prefill_window && n_tokens_all > cparams.n_ubatch && getenv("GGML_PIPELINE_TRACE")) {
++        LLAMA_LOG_INFO("pipeline admission: enabled=%d tokens=%u window=%u pp=%d samplers=%d seq=%d\n",
++                       (int) pipeline, n_tokens_all, rpc_prefill_window, (int) cparams.pipeline_parallel, (int) has_samplers, seq);
++    }
++    const bool fresh_pipeline_sequence = pipeline;
++    std::array<ggml_backend_sched_t, 8> window = {};
++    size_t pending = 0;
++    bool next_window_failed = false;
++    ggml_backend_sched_t previous_layout=sched.get();
++    auto rollback_rolling = [&]() {
++        stream.reset();
++        synchronize();
++        for (const auto & entry:original_end) {
++            hybrid->get_mem_attn()->seq_rm(entry.first,entry.second+1,-1);
++            hybrid->get_mem_recr()->seq_rm(entry.first,-1,-1);
++            auto saved=recurrent_checkpoint.find(entry.first);
++            if (saved!=recurrent_checkpoint.end() && state_seq_set_data(entry.first,saved->second.data(),saved->second.size(),
++                    LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)!=saved->second.size()) {
++                LLAMA_LOG_ERROR("%s: could not restore sequence %d after rolling failure\n",__func__,entry.first);
++            }
++        }
++    };
++    auto advance = [&]() {
++        if (mctx->next()) { return true; }
++        if (!planned) { return false; }
++        const uint32_t prefix = balloc->get_n_used();
++        if (stream) {
++            if (prefix==n_tokens_all) {return false;}
++            if (native_chunk_reference) {synchronize();}
++            if ((getenv("MYLLAMA_ROLL_ORDERED") && ggml_rolling_drain(stream.get())!=GGML_STATUS_SUCCESS) ||
++                    ggml_rolling_room(stream.get(),&roll_state)!=GGML_STATUS_SUCCESS) {
++                next_window_failed=true;
++                return false;
++            }
++            window_prefix=prefix;
++            if (native_chunk_reference) {
++                std::fill_n(roll_state.started,3,roll.committed.size());
++                std::fill_n(roll_state.completed,3,roll.committed.size());
++            }
++            window_started=ggml_time_us();
++            const uint32_t c=replay ? planner.replay.at(roll.committed.size()) : roll.next(prefix,roll_state,ggml_time_us());
++            window_sizes={c};
++            mctx=prepare_window();
++            next_window_failed=!mctx || mctx->get_status()!=LLAMA_MEMORY_STATUS_SUCCESS;
++            return !next_window_failed;
++        }
++        if (!pipeline || window_sizes.size() == 1 || !fresh_pipeline_sequence) { synchronize(); }
++        const double ms = (ggml_time_us() - window_started) / 1000.0;
++        int sampled = -1;
++#if defined(__linux__) && defined(__GNUC__)
++        if (route_sample) { sampled = myllama_v4_route_read(); }
++#endif
++        if (getenv("GGML_PIPELINE_TRACE")) {
++            std::string sizes;
++            for (auto size : window_sizes) { sizes += (sizes.empty() ? "" : ",") + std::to_string(size); }
++            LLAMA_LOG_INFO("v4 window: prefix=%u sizes=%s ms=%.3f action=%d unique128=%d\n", window_prefix, sizes.c_str(), ms, planner.selected, sampled);
++        }
++        planner.observe(window_prefix, prefix == n_tokens_all, ms);
++        planner.unique = getenv("MYLLAMA_V4_ROUTE_CONTROL") ? sampled : -1;
++        if (prefix == n_tokens_all) { return false; }
++        GGML_ASSERT(pending == 0);
++        window_started = ggml_time_us();
++        window_prefix = prefix;
++        window_sizes = planner.next(prefix);
++        if (!window_sizes.empty()) { mctx = prepare_window(); }
++        next_window_failed = window_sizes.empty() || !mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS;
++        return !next_window_failed;
++    };
+     do {
+         const auto & ubatch = mctx->get_ubatch();
+ 
+@@ -2364,9 +2708,137 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         ggml_status status;
+ 
+-        const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
++        const auto gtype = ctx_type_to_graph_type(cparams.ctx_type);
++        llm_graph_result * res = nullptr;
++        const bool defer = pipeline && pending + 1 < rpc_prefill_window && !n_outputs &&
++                           n_tokens_prev + ubatch.n_tokens < (planned ? balloc->get_n_used() : n_tokens_all);
++        if (native_chunk_reference) {
++            res=process_ubatch(ubatch,gtype,mctx.get(),status);
++            roll.committed.push_back({window_prefix,ubatch.n_tokens});
++            if (!res) {rollback_rolling();return -3;}
++            if (getenv("GGML_PIPELINE_TRACE")) {
++                LLAMA_LOG_INFO("rolling admit: prefix=%u c=%u blind=0 sample_end=0 sample_rows=0 ready0=1 reference=1\n",
++                        window_prefix,ubatch.n_tokens);
++            }
++        } else if (stream) {
++            const uint32_t end=window_prefix+ubatch.n_tokens;
++            const bool last=end==n_tokens_all;
++            auto plan=sched.get();
++            auto result=get_gf_res_prev();
++            llm_graph_result ** active=&gf_res_prev_active;
++            if (!last && !(getenv("MYLLAMA_ROLL_MAIN_ORDERED") && getenv("MYLLAMA_ROLL_ORDERED"))) {
++                const size_t index=roll.committed.size()%arena_count;
++                auto & slot=index<pipeline_arenas.size() ? pipeline_arenas[index] : extra_arena;
++                if (!slot.sched) {
++                    slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(),backend_buft.data(),backend_ptrs.size(),
++                                                           graph_max_nodes(),cparams.pipeline_parallel,cparams.op_offload));
++                    ggml_backend_sched_share_pipeline_scratch(slot.sched.get(),sched.get());
++                    ggml_backend_sched_set_copy_callback(slot.sched.get(),sched_copy_experts,this);
++                    slot.result=std::make_unique<llm_graph_result>(graph_max_nodes());
++                }
++                plan=slot.sched.get(); result=slot.result.get(); active=&slot.active;
++            }
++            if (previous_layout!=plan) {
++                if (!ggml_backend_sched_inherit_layout(plan,previous_layout)) {rollback_rolling();return -2;}
++                *active=nullptr;
++                gf_res_prev_active=nullptr;
++            }
++            previous_layout=plan;
++            const int64_t graph_started=ggml_time_us();
++            res=prepare_ubatch(ubatch,gtype,mctx.get(),status,plan,result,*active,false,true,true,true);
++            if (res) {
++                if (!unified) {graph_set_threads(true);}
++                auto ids=roll.sample && !last ? ggml_graph_get_tensor(res->get_gf(),"ffn_moe_topk-14") : nullptr;
++                float * dest=logits.data && n_outputs>0 ? logits.data+n_outputs_prev*n_vocab : nullptr;
++                auto output=res->get_logits();
++                const int64_t edges_started=ggml_time_us();
++                if (dest && (!output || ggml_nbytes(output)!=size_t(n_outputs)*n_vocab*sizeof(float))) {
++                    status=GGML_STATUS_FAILED;
++                } else {
++                    status=ggml_rolling_push(stream.get(),plan,ids,end,ubatch.n_tokens,output,dest);
++                }
++                roll.committed.push_back({window_prefix,ubatch.n_tokens});
++                const int64_t prep_us=ggml_time_us()-window_started;
++                roll.prepared(prep_us/1000.0);
++                if (adaptive_water && status==GGML_STATUS_SUCCESS && !last) {
++                    roll.water=roll.layout_water ? ggml_rolling_adapt_water_floor(stream.get(),prep_us,
++                            roll.mixed_water_floor(roll_state,window_prefix,ubatch.n_tokens)) :
++                            ggml_rolling_adapt_water(stream.get(),prep_us);
++                }
++                if (getenv("GGML_PIPELINE_TRACE")) {
++                    LLAMA_LOG_INFO("rolling admit: prefix=%u c=%u blind=%u sample_end=%u sample_rows=%u ready0=%zu plan_us=%" PRId64 " graph_us=%" PRId64 " edges_us=%" PRId64 "\n",
++                        window_prefix,ubatch.n_tokens,roll.blind_choice,roll_state.sample_end,roll_state.sample_rows,
++                        roll.committed.size()-roll_state.started[0],graph_started-window_started,edges_started-graph_started,ggml_time_us()-edges_started);
++                }
++                if (status==GGML_STATUS_SUCCESS && !last) {
++                    n_tokens_prev+=ubatch.n_tokens;
++                    n_outputs_prev+=n_outputs;
++                    continue;
++                }
++                if (status==GGML_STATUS_SUCCESS) {status=ggml_rolling_drain(stream.get());}
++                if (status!=GGML_STATUS_SUCCESS) {res=nullptr;}
++            }
++            if (!res) {
++                rollback_rolling();
++                return status==GGML_STATUS_ABORTED ? 2 : status==GGML_STATUS_ALLOC_FAILED ? -2 : -3;
++            }
++        } else if (defer || pending) {
++            ggml_backend_sched_t plan = sched.get();
++            if (defer) {
++                auto & slot = pipeline_arenas[pending];
++                if (!slot.sched) {
++                    slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
++                                                           graph_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
++                    if (rpc_prefill_window > 3) {
++                        ggml_backend_sched_share_pipeline_scratch(slot.sched.get(), sched.get());
++                    }
++                    ggml_backend_sched_set_copy_callback(slot.sched.get(), sched_copy_experts, this);
++                    slot.result = std::make_unique<llm_graph_result>(graph_max_nodes());
++                }
++                plan = slot.sched.get();
++                res = prepare_ubatch(ubatch, gtype, mctx.get(), status, plan, slot.result.get(), slot.active, false, true, rpc_prefill_window > 3);
++            } else {
++                res = prepare_ubatch(ubatch, gtype, mctx.get(), status, plan, get_gf_res_prev(),
++                                     gf_res_prev_active, cparams.pipeline_parallel, true, rpc_prefill_window > 3);
++            }
++            if (res) {
++                window[pending++] = plan;
++                if (defer) {
++                    n_tokens_prev += ubatch.n_tokens;
++                    continue;
++                }
++                graph_set_threads(true);
++                status = ggml_backend_sched_graph_compute_window(window.data(), pending);
++                if (status != GGML_STATUS_SUCCESS) {
++                    res = nullptr;
++                }
++            } else if (status == GGML_STATUS_ALLOC_FAILED) {
++                // apply() already reserved this block. Run earlier reservations before retrying
++                // in the original arena without applying the recurrent memory context twice.
++                LLAMA_LOG_WARN("%s: prefill window %u cannot prepare private inputs or reserve arena %zu, continuing with the legacy scheduler\n",
++                               __func__, rpc_prefill_window, pending + 1);
++                graph_set_threads(true);
++                status = pending ? ggml_backend_sched_graph_compute_window(window.data(), pending) : GGML_STATUS_SUCCESS;
++                pipeline_arenas = {};
++                pipeline = false;
++                if (status == GGML_STATUS_SUCCESS) {
++                    res = prepare_ubatch(ubatch, gtype, mctx.get(), status, sched.get(), get_gf_res_prev(),
++                                         gf_res_prev_active, cparams.pipeline_parallel, false);
++                    if (res && (status = graph_compute(res->get_gf(), true)) != GGML_STATUS_SUCCESS) {
++                        res = nullptr;
++                    }
++                }
++            }
++            pending = 0;
++        } else {
++            res = process_ubatch(ubatch, gtype, mctx.get(), status);
++        }
+ 
+         if (!res) {
++            if (fresh_pipeline_sequence) {
++                ggml_backend_sched_synchronize(sched.get());
++                memory->seq_rm(seq, -1, -1);
++            }
+             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
+             llama_pos pos_min[LLAMA_MAX_SEQ];
+             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+@@ -2402,7 +2874,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
+         //}
+ 
+-        auto * t_logits  = res->get_logits();
++        auto * t_logits  = stream && !native_chunk_reference ? nullptr : res->get_logits();
+         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
+         auto * t_h_nextn = cparams.embeddings_nextn ? res->get_h_nextn()  : nullptr;
+ 
+@@ -2528,7 +3000,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+ 
+         n_outputs_prev += n_outputs;
+         n_tokens_prev  += ubatch.n_tokens;
+-    } while (mctx->next());
++    } while (advance());
++    if (next_window_failed) {
++        if (stream) {rollback_rolling();return -2;}
++        synchronize();
++        memory->seq_rm(0, -1, -1);
++        return -2;
++    }
+ 
+     if (layer_inp_dev && ev_layer_inp_written) {
+         ggml_backend_event_record(ev_layer_inp_written.get(), layer_inp_backend);
+@@ -3079,14 +3557,17 @@ llm_graph_params llama_context::graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+-                          llm_graph_type   gtype) const {
++                          llm_graph_type   gtype, ggml_backend_sched_t plan) const {
++    if (!plan) {
++        plan = sched.get();
++    }
+     return {
+         /*.model       =*/ &model,
+         /*.hparams     =*/ model.hparams,
+         /*.cparams     =*/ cparams,
+         /*.ubatch      =*/ ubatch,
+         /*.gtype       =*/ gtype,
+-        /*.sched       =*/ sched.get(),
++        /*.sched       =*/ plan,
+         /*.backend_cpu =*/ backend_cpu,
+         /*.cvec        =*/ cvec.get(),
+         /*.loras       =*/ loras.get(),
+@@ -3101,7 +3582,7 @@ llm_graph_params llama_context::graph_params(
+         /*.h_nextn_src   =*/ supports_state_row() ? cparams.ctx_state_src->get_h_nextn_dev() : nullptr,
+         /*.samplers    =*/ sampling.samplers,
+         /*.n_outputs   =*/ n_outputs,
+-        /*.cb          =*/ graph_get_cb(),
++        /*.cb          =*/ graph_get_cb(plan),
+         /*.res         =*/ res,
+     };
+ }
+@@ -3125,9 +3606,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+             lctx->n_reallocs_same, lctx->n_reallocs_diff);
+ }
+ 
+-ggml_status llama_context::graph_compute(
+-            ggml_cgraph * gf,
+-                   bool   batched) {
++void llama_context::graph_set_threads(bool batched) {
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
+ 
+@@ -3145,7 +3624,12 @@ ggml_status llama_context::graph_compute(
+     }
+ 
+     copy_experts.reset();
++}
+ 
++ggml_status llama_context::graph_compute(
++            ggml_cgraph * gf,
++                   bool   batched) {
++    graph_set_threads(batched);
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+@@ -3240,8 +3724,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+     return true;
+ }
+ 
+-llm_graph_cb llama_context::graph_get_cb() const {
+-    return [&](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
++llm_graph_cb llama_context::graph_get_cb(ggml_backend_sched_t plan) const {
++    return [this, plan](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
+         if (il >= 0) {
+             ggml_format_name(cur, "%s-%d", name, il);
+         } else {
+@@ -3258,7 +3742,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
+                 for (const auto & backend : backends) {
+                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
+                         if (ggml_backend_supports_op(backend.get(), cur)) {
+-                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
++                            ggml_backend_sched_set_tensor_backend(plan, cur, backend.get());
+                         }
+                     }
+                 }
+@@ -4664,6 +5148,39 @@ int32_t llama_n_threads_batch(llama_context * ctx) {
+     return ctx->n_threads_batch();
+ }
+ 
++bool llama_context::set_rpc_prefill_window(uint32_t window) {
++    if (window != 0 && (window < 2 || window > 8)) {
++        return false;
++    }
++    if (window) {
++        const bool rpc = std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
++            return strncmp(ggml_backend_name(backend), "RPC", 3) == 0;
++        });
++        const bool cuda = std::any_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
++            return strncmp(ggml_backend_name(backend), "CUDA", 4) == 0;
++        });
++        const bool events = std::all_of(backend_ptrs.begin(), backend_ptrs.end(), [](ggml_backend_t backend) {
++            auto dev = ggml_backend_get_device(backend);
++            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) { return true; }
++            ggml_backend_dev_props props;
++            ggml_backend_dev_get_props(dev, &props);
++            return props.caps.async && props.caps.events;
++        });
++        if (!rpc || !cuda || !events) {
++            window = 0;
++        }
++    }
++    if (rpc_prefill_window != window) {
++        pipeline_arenas = {};
++        rpc_prefill_window = window;
++    }
++    return true;
++}
++
++bool llama_set_rpc_prefill_window(llama_context * ctx, uint32_t window) {
++    return ctx && ctx->set_rpc_prefill_window(window);
++}
++
+ void llama_set_abort_callback(llama_context * ctx, bool (*abort_callback)(void * data), void * abort_callback_data) {
+     ctx->set_abort_callback(abort_callback, abort_callback_data);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 3e3921c..3e1bcf8 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -160,6 +160,8 @@ struct llama_context {
+             llama_memory_context_i * mctx,
+                        ggml_status & ret);
+ 
++    bool set_rpc_prefill_window(uint32_t window);
++
+     int encode(const llama_batch_ext & batch_inp);
+     int decode(const llama_batch_ext & batch_inp);
+ 
+@@ -286,15 +288,25 @@ public:
+     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+ 
+ private:
++    struct pipeline_arena {
++        ggml_backend_sched_ptr sched;
++        llm_graph_result_ptr result;
++        llm_graph_result * active = nullptr;
++    };
++
++    llm_graph_result * prepare_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype,
++            llama_memory_context_i * mctx, ggml_status & ret, ggml_backend_sched_t plan,
++            llm_graph_result * res, llm_graph_result *& active, bool fence_reuse, bool apply_memory = true, bool require_host_inputs = false, bool retired = false);
++    void graph_set_threads(bool batched);
+     llm_graph_result * get_gf_res_prev();
+ 
+     llm_graph_params graph_params(
+                         llm_graph_result * res,
+                       const llama_ubatch & ubatch,
+             const llama_memory_context_i * mctx,
+-                          llm_graph_type   gtype) const;
++                          llm_graph_type   gtype, ggml_backend_sched_t plan = nullptr) const;
+ 
+-    llm_graph_cb graph_get_cb() const;
++    llm_graph_cb graph_get_cb(ggml_backend_sched_t plan) const;
+ 
+     // parameters defining the backend scheduler instance
+     struct sched_params {
+@@ -509,5 +521,8 @@ private:
+     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
++    uint32_t rpc_prefill_window = 0;
++    std::array<pipeline_arena, 7> pipeline_arenas;
++
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+ };
+diff --git a/src/llama-memory-hybrid.cpp b/src/llama-memory-hybrid.cpp
+index 7d3b279..71f72a1 100644
+--- a/src/llama-memory-hybrid.cpp
++++ b/src/llama-memory-hybrid.cpp
+@@ -1,4 +1,4 @@
+-#include "llama-memory-hybrid.h"
++#include "llama-chunk-memory.h"
+ 
+ #include "llama-impl.h"
+ #include "llama-model.h"
+@@ -65,6 +65,19 @@ llama_memory_hybrid::llama_memory_hybrid(
+             : filter_recr
+     )) {}
+ 
++llama_memory_context_ptr llama_prepare_hybrid_chunks(llama_memory_hybrid & memory, std::vector<llama_ubatch> chunks) {
++    if (!memory.get_mem_recr()->prepare(chunks)) {
++        LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
++        return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
++    }
++    auto slots = memory.get_mem_attn()->prepare(chunks);
++    if (slots.empty()) {
++        LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
++        return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
++    }
++    return std::make_unique<llama_memory_hybrid_context>(&memory, std::move(slots), std::move(chunks));
++}
++
+ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     do {
+         balloc.split_reset();
+@@ -102,22 +115,7 @@ llama_memory_context_ptr llama_memory_hybrid::init_batch(llama_batch_allocr & ba
+             break;
+         }
+ 
+-        // prepare the recurrent batches first
+-        if (!mem_recr->prepare(ubatches)) {
+-            // TODO: will the recurrent cache be in an undefined context at this point?
+-            LLAMA_LOG_ERROR("%s: failed to prepare recurrent ubatches\n", __func__);
+-            return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+-        }
+-
+-        // prepare the attention cache
+-        auto heads_attn = mem_attn->prepare(ubatches);
+-        if (heads_attn.empty()) {
+-            LLAMA_LOG_ERROR("%s: failed to prepare attention ubatches\n", __func__);
+-            return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+-        }
+-
+-        return std::make_unique<llama_memory_hybrid_context>(
+-                this, std::move(heads_attn), std::move(ubatches));
++        return llama_prepare_hybrid_chunks(*this, std::move(ubatches));
+     } while(false);
+ 
+     return std::make_unique<llama_memory_hybrid_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 36e48a0..f25018a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -386,6 +386,7 @@ if (APPLE)
+ endif()
+ 
+ if (NOT GGML_BACKEND_DL AND GGML_CPU)
++    llama_build_and_test(test-rpc-prefill-pipeline.cpp LABEL behavior LINK ggml ggml-cpu)
+     # these tests use the backends directly and cannot be built with dynamic loading
+     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
+     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
+diff --git a/ggml/include/ggml-pipeline-scratch.h b/ggml/include/ggml-pipeline-scratch.h
+new file mode 100644
+index 0000000..fef7a6e
+--- /dev/null
++++ b/ggml/include/ggml-pipeline-scratch.h
+@@ -0,0 +1,34 @@
++#pragma once
++#include "ggml-backend.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Windows with private host inputs may reuse accelerator scratch in per-device FIFO order.
++struct ggml_rolling_session;
++GGML_API bool ggml_backend_sched_inherit_layout(ggml_backend_sched_t dst, ggml_backend_sched_t previous);
++bool ggml_gallocr_inherit_layout(ggml_gallocr_t dst, ggml_gallocr_t src);
++// Only after all users of this arena have retired. Shared device buffers are refcounted.
++GGML_API bool ggml_backend_sched_alloc_retired(ggml_backend_sched_t, struct ggml_cgraph *);
++struct ggml_rolling_snapshot {
++    size_t started[3];
++    size_t completed[3];
++    int64_t started_us[3];
++    uint32_t sample_end, sample_rows;
++    uint16_t histogram[256];
++};
++GGML_API struct ggml_rolling_session * ggml_rolling_new(size_t slots, size_t water, size_t token_budget);
++GGML_API struct ggml_rolling_session * ggml_unified_new(size_t slots,size_t ready,size_t cap,bool window);
++GGML_API enum ggml_status ggml_rolling_room(struct ggml_rolling_session *, struct ggml_rolling_snapshot *);
++GGML_API size_t ggml_rolling_adapt_water(struct ggml_rolling_session *, int64_t prepare_us);
++GGML_API size_t ggml_rolling_adapt_water_floor(struct ggml_rolling_session *, int64_t prepare_us, size_t minimum);
++GGML_API enum ggml_status ggml_rolling_push(struct ggml_rolling_session *, ggml_backend_sched_t,
++        struct ggml_tensor * route, uint32_t end, uint32_t rows, struct ggml_tensor * logits, float * output);
++GGML_API enum ggml_status ggml_rolling_drain(struct ggml_rolling_session *);
++GGML_API void ggml_rolling_free(struct ggml_rolling_session *);
++GGML_API void ggml_backend_sched_share_pipeline_scratch(ggml_backend_sched_t dst, ggml_backend_sched_t src);
++GGML_API bool ggml_backend_sched_pipeline_inputs_on_host(const struct ggml_cgraph * graph);
++void ggml_gallocr_share_buffer(ggml_gallocr_t dst, ggml_gallocr_t src, int i);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/ggml/src/ggml-pipeline.h b/ggml/src/ggml-pipeline.h
+new file mode 100644
+index 0000000..bea1db2
+--- /dev/null
++++ b/ggml/src/ggml-pipeline.h
+@@ -0,0 +1,137 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <deque>
++#include <cstddef>
++#include <utility>
++#include <vector>
++
++// Single-owner control state. Device completion and boundary visibility are reported separately.
++class ggml_pipeline_queue {
++public:
++    struct output_row {
++        uint64_t request;  // includes the service slot generation
++        uint32_t row;
++    };
++    struct task {
++        uint64_t block;
++        size_t rank;
++    };
++    enum class admission { accepted, duplicate, full, unsupported };
++    struct budget { size_t blocks, tokens; };
++
++    ggml_pipeline_queue(size_t ranks, size_t window, size_t token_limit)
++        : ready(ranks), window(window), token_limit(token_limit) {}
++
++    budget capacity() const { return {window - blocks.size(), token_limit - tokens}; }
++    bool drained() const { return blocks.empty(); }
++
++    // Block IDs are positive and strictly increasing within a scheduling session.
++    admission try_admit(uint64_t id, size_t count, std::vector<output_row> outputs = {}) {
++        if (!id || !count || count > token_limit || ready.empty()) {
++            return admission::unsupported;
++        }
++        if (id <= last_id) {
++            return admission::duplicate;
++        }
++        if (blocks.size() == window || count > capacity().tokens) {
++            return admission::full;
++        }
++        blocks.push_back({id, count, 0, state::ready, std::move(outputs)});
++        ready.front().push_back(id);
++        last_id = id;
++        tokens += count;
++        return admission::accepted;
++    }
++
++    bool submit(size_t rank, task & result) {
++        if (rank >= ready.size() || ready[rank].empty()) {
++            return false;
++        }
++        const uint64_t id = ready[rank].front();
++        // A late transfer of an older block must not reorder recurrent updates on this rank.
++        for (const auto & earlier : blocks) {
++            if (earlier.id >= id) {
++                break;
++            }
++            if (earlier.rank < rank || (earlier.rank == rank && earlier.phase == state::ready)) {
++                return false;
++            }
++        }
++        auto it = find(id);
++        ready[rank].pop_front();
++        it->phase = state::submitted;
++        result = {id, rank};
++        return true;
++    }
++
++    bool produced(task t) {
++        auto it = find(t.block);
++        if (it == blocks.end() || it->rank != t.rank || it->phase != state::submitted) {
++            return false;
++        }
++        it->phase = state::transferring;
++        return true;
++    }
++
++    // The executor may also signal when visibility is ordered on the consumer stream.
++    bool visible(task t) {
++        auto it = find(t.block);
++        if (it == blocks.end() || it->rank != t.rank || it->phase != state::transferring) {
++            return false;
++        }
++        if (++it->rank == ready.size()) {
++            it->phase = state::output;
++        } else {
++            it->phase = state::ready;
++            auto & queue = ready[it->rank];
++            queue.insert(std::upper_bound(queue.begin(), queue.end(), t.block), t.block);
++        }
++        return true;
++    }
++
++    void cancel(uint64_t request) {
++        for (auto & b : blocks) {
++            auto & rows = b.outputs;
++            rows.erase(std::remove_if(rows.begin(), rows.end(), [=](const output_row & r) {
++                return r.request == request;
++            }), rows.end());
++        }
++    }
++    bool take_output(uint64_t id, std::vector<output_row> & result) {
++        auto it = find(id);
++        if (it == blocks.end() || it->phase != state::output) {
++            return false;
++        }
++        result = std::move(it->outputs);
++        it->phase = state::held;
++        return true;
++    }
++    bool release(uint64_t id) {
++        auto it = find(id);
++        if (it == blocks.end() || it->phase != state::held) {
++            return false;
++        }
++        tokens -= it->tokens;
++        blocks.erase(it);
++        return true;
++    }
++
++private:
++    enum class state { ready, submitted, transferring, output, held };
++    struct block {
++        uint64_t id;
++        size_t tokens, rank;
++        state phase;
++        std::vector<output_row> outputs;
++    };
++    std::deque<block>::iterator find(uint64_t id) {
++        return std::find_if(blocks.begin(), blocks.end(), [=](const block & b) { return b.id == id; });
++    }
++    std::vector<std::deque<uint64_t>> ready;
++    std::deque<block> blocks;
++    size_t window, token_limit;
++    uint64_t last_id = 0;
++    size_t tokens = 0;
++};
+diff --git a/ggml/src/ggml-prefill-water.h b/ggml/src/ggml-prefill-water.h
+new file mode 100644
+index 0000000..08755f9
+--- /dev/null
++++ b/ggml/src/ggml-prefill-water.h
+@@ -0,0 +1,37 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++
++struct ggml_prefill_times {
++    std::array<int64_t,8> us{};
++    size_t cursor=0, count=0;
++
++    void record(int64_t value) {
++        if (value<=0) {return;}
++        us[cursor]=value;
++        cursor=(cursor+1)%us.size();
++        count=std::min(count+1,us.size());
++    }
++    int64_t percentile(size_t numerator,size_t denominator) const {
++        auto sorted=us;
++        std::sort(sorted.begin(),sorted.begin()+count);
++        return count ? sorted[(count*numerator+denominator-1)/denominator-1] : 0;
++    }
++};
++
++struct ggml_prefill_water {
++    ggml_prefill_times prepare, service;
++    size_t lower_votes=0;
++
++    size_t choose(size_t current,size_t maximum) {
++        if (service.count<2 || prepare.count<2) {return current;}
++        const auto host=prepare.percentile(9,10), rank=service.percentile(1,4);
++        const auto target=std::min<uint64_t>(maximum,1+uint64_t(host-1)/uint64_t(rank));
++        if (target>=current) {lower_votes=0;return target;}
++        if (++lower_votes<2) {return current;}
++        lower_votes=0;
++        return current-1;
++    }
++};
+diff --git a/ggml/src/ggml-rpc/mask-rows.h b/ggml/src/ggml-rpc/mask-rows.h
+new file mode 100644
+index 0000000..d187ae9
+--- /dev/null
++++ b/ggml/src/ggml-rpc/mask-rows.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <cstdint>
++#include <cstring>
++#include <vector>
++
++template<typename T>
++static bool rpc_pack_mask(const void * data, size_t rows, size_t cols, T neg_inf, std::vector<uint32_t> & limits) {
++    auto * p = static_cast<const uint8_t *>(data);
++    limits.reserve(rows);
++    for (size_t r = 0; r < rows; ++r) {
++        size_t i = 0;
++        T value;
++        for (; i < cols; ++i) {
++            memcpy(&value, p + i*sizeof(T), sizeof(T));
++            if (value != 0) { break; }
++        }
++        limits.push_back(static_cast<uint32_t>(i));
++        for (; i < cols; ++i) {
++            memcpy(&value, p + i*sizeof(T), sizeof(T));
++            if (value != neg_inf) { return false; }
++        }
++        p += cols*sizeof(T);
++    }
++    return true;
++}
++
++template<typename T>
++static bool rpc_unpack_mask(const std::vector<uint32_t> & limits, size_t cols, T neg_inf, uint8_t * out) {
++    for (auto prefix : limits) {
++        if (prefix > cols) { return false; }
++        memset(out, 0, prefix * sizeof(T));
++        for (size_t j = prefix; j < cols; ++j) {
++            memcpy(out + j*sizeof(T), &neg_inf, sizeof(T));
++        }
++        out += cols*sizeof(T);
++    }
++    return true;
++}
+diff --git a/ggml/src/ggml-unified-prefill.inc b/ggml/src/ggml-unified-prefill.inc
+new file mode 100644
+index 0000000..f3aafe1
+--- /dev/null
++++ b/ggml/src/ggml-unified-prefill.inc
+@@ -0,0 +1,204 @@
++// One producer owns graph preparation. One dispatcher owns the rank queues.
++struct ggml_unified_driver {
++    using block = ggml_rolling_session::block;
++    ggml_rolling_session & core;
++    const size_t cap;
++    const bool window;
++    std::vector<std::unique_ptr<block>> inbox;
++    size_t sent=0, released_to_dispatch=0, target=0, reclaim_target=0;
++    uint32_t rows_sent=0;
++    bool reserved=false, stopping=false;
++    ggml_status result=GGML_STATUS_SUCCESS;
++    ggml_rolling_snapshot observed{};
++    std::deque<size_t> fences;
++    size_t last_fence=0;
++    std::thread worker;
++
++    ggml_unified_driver(ggml_rolling_session & s,size_t c,bool w)
++        : core(s),cap(c),window(w),inbox(s.slots.size()) {}
++
++    void wake_locked() {
++        ++core.wake.generation;
++        core.wake.changed.notify_all();
++    }
++
++    ggml_status reserve(ggml_rolling_snapshot * snap) {
++        std::unique_lock<std::mutex> lock(core.wake.mutex);
++        if (reserved || stopping) {return GGML_STATUS_FAILED;}
++        if (sent-observed.completed[2]==inbox.size()) {
++            // Amortize an unavoidable read. A partial preparation window must
++            // never depend on retirement of a block it has not released yet.
++            reclaim_target=std::min(released_to_dispatch,observed.completed[2]+2);
++            wake_locked();
++        }
++        core.wake.changed.wait(lock,[&] {
++            return result!=GGML_STATUS_SUCCESS || (sent-observed.completed[2]<inbox.size() &&
++                                                   sent-observed.started[0]<core.water);
++        });
++        *snap=observed;
++        reserved=result==GGML_STATUS_SUCCESS;
++        return result;
++    }
++
++    ggml_status publish(ggml_backend_sched_t plan,ggml_tensor * ids,uint32_t end,uint32_t rows,
++                        ggml_tensor * logits,float * output) {
++        if (!reserved || !rows || rows>cap || uint64_t(rows_sent)+rows!=end) {return GGML_STATUS_FAILED;}
++        const size_t i=sent%inbox.size();
++        auto b=std::make_unique<block>();
++        if (!core.setup(*b,plan,ids,rows,core.retired_staging[i].data())) {return GGML_STATUS_FAILED;}
++        if (output && (!logits || ggml_backend_sched_get_tensor_backend(plan,logits)!=core.device[2])) {return GGML_STATUS_FAILED;}
++        b->end=end;b->logits=logits;b->output=output;
++        std::lock_guard<std::mutex> lock(core.wake.mutex);
++        if (result!=GGML_STATUS_SUCCESS) {return result;}
++        inbox[i]=std::move(b);rows_sent=end;++sent;reserved=false;
++        if (!window || sent%inbox.size()==0) {released_to_dispatch=sent;}
++        if (core.trace) {
++            GGML_LOG_INFO("unified ready: id=%zu rows=%u ready=%zu owned=%zu us=%" PRId64 "\n",
++                sent,rows,sent-observed.started[0],sent-observed.completed[2],ggml_time_us());
++        }
++        wake_locked();
++        return GGML_STATUS_SUCCESS;
++    }
++
++    void update() {
++        std::lock_guard<std::mutex> lock(core.wake.mutex);
++        observed=core.snapshot;
++        wake_locked();
++    }
++
++    void mark(size_t id) {
++        auto & b=core.at(id);
++        ggml_backend_tensor_get_async(core.device[2],b.marker,&b.ack,0,1);
++        ggml_pipeline_mark_read(core.device[2],b.edge[2],core.wake);
++        last_fence=id;
++        fences.push_back(id);
++        if (core.trace) {GGML_LOG_INFO("unified fence: through=%zu us=%" PRId64 "\n",id,ggml_time_us());}
++    }
++
++    bool visible(ggml_pipeline_boundary & edge) {
++        if (!edge.completed.valid()) {return true;} // synchronous fallback
++        {
++            std::lock_guard<std::mutex> lock(core.wake.mutex);
++            if (!edge.ready) {return false;}
++        }
++        edge.completed.get();
++        return true;
++    }
++
++    void fence_on_failure() {
++        // An RPC dispatcher barrier alone does not prove remote GPU completion.
++        for (auto & slot:core.slots) {
++            if (!slot) {continue;}
++            uint8_t byte;
++            for (int j=0;j<3;++j) {
++                auto * t=j==2 ? slot->marker : slot->edge[j].copies.front().src;
++                ggml_backend_tensor_get(t,&byte,0,1);
++            }
++            break;
++        }
++    }
++
++    void dispatch() {
++        auto & s=core;
++        for (;;) {
++            size_t generation,flush,need;
++            {
++                std::lock_guard<std::mutex> lock(s.wake.mutex);
++                generation=s.wake.generation;
++                while (s.admitted<released_to_dispatch) {
++                    const size_t i=s.admitted%inbox.size();
++                    auto & b=inbox[i];
++                    if (s.queue.try_admit(s.admitted+1,b->rows)!=ggml_pipeline_queue::admission::accepted) {
++                        throw std::logic_error("unified admission accounting");
++                    }
++                    s.slots[i]=std::move(b);++s.admitted;
++                }
++                flush=target;
++                need=reclaim_target;
++                if (stopping && observed.completed[2]==sent) {return;}
++            }
++            bool progress=false;
++            for (int j=0;j<2;++j) {
++                while (s.snapshot.completed[j]<s.snapshot.started[j]) {
++                    const size_t id=s.snapshot.completed[j]+1;
++                    if (!visible(s.at(id).edge[j])) {break;}
++                    s.finish(id,j);progress=true;
++                }
++            }
++            while (!fences.empty() && visible(s.at(fences.front()).edge[2])) {
++                const auto last=fences.front();fences.pop_front();
++                while (s.snapshot.completed[2]<last) {s.finish(s.snapshot.completed[2]+1,2);}
++                if (s.trace) {GGML_LOG_INFO("unified retired: through=%zu us=%" PRId64 "\n",last,ggml_time_us());}
++                update();progress=true;
++            }
++            for (int j=2;j>=0;--j) {
++                ggml_pipeline_queue::task task;
++                if (!s.queue.submit(j,task)) {continue;}
++                auto & b=s.at(task.block);
++                if (j==0) {
++                    std::lock_guard<std::mutex> lock(s.wake.mutex);
++                    observed.started[0]=task.block;
++                    observed.started_us[0]=ggml_time_us();
++                    wake_locked();
++                }
++                s.submit_graph(task);
++                if (s.status!=GGML_STATUS_SUCCESS) {return;}
++                if (j<2) {
++                    ggml_pipeline_stage_read(s.device[j],b.edge[j],s.wake);
++                } else {
++                    if (b.output) {ggml_backend_tensor_get_async(s.device[2],b.logits,b.output,0,ggml_nbytes(b.logits));}
++                    if (b.output || task.block==flush || (last_fence<need && task.block>=need)) {mark(task.block);}
++                }
++                if (s.trace) {GGML_LOG_INFO("unified submit: id=%zu rank=%d us=%" PRId64 "\n",
++                                             size_t(task.block),j,s.snapshot.started_us[j]);}
++                progress=true;
++            }
++            const auto submitted=s.snapshot.started[2];
++            if (submitted>last_fence && ((flush && submitted==flush) || (last_fence<need && submitted>=need))) {
++                mark(submitted);progress=true;
++            }
++            if (progress) {update();continue;}
++            std::unique_lock<std::mutex> lock(s.wake.mutex);
++            s.wake.changed.wait(lock,[&]{return s.wake.generation!=generation;});
++        }
++    }
++
++    void start() {
++        worker=std::thread([this] {
++            try {dispatch();}
++            catch (const std::bad_alloc &) {core.status=GGML_STATUS_ALLOC_FAILED;}
++            catch (const std::exception & e) {
++                GGML_LOG_ERROR("unified dispatch failed: %s\n",e.what());core.status=GGML_STATUS_FAILED;
++            }
++            if (core.status!=GGML_STATUS_SUCCESS) {fence_on_failure();}
++            std::lock_guard<std::mutex> lock(core.wake.mutex);
++            result=core.status;wake_locked();
++        });
++    }
++
++    ggml_status drain() {
++        std::unique_lock<std::mutex> lock(core.wake.mutex);
++        target=released_to_dispatch=sent;
++        wake_locked();
++        core.wake.changed.wait(lock,[&]{return observed.completed[2]==sent || result!=GGML_STATUS_SUCCESS;});
++        return result;
++    }
++
++    ~ggml_unified_driver() {
++        if (!worker.joinable()) {return;}
++        {
++            std::lock_guard<std::mutex> lock(core.wake.mutex);
++            stopping=true;target=released_to_dispatch=sent;wake_locked();
++        }
++        worker.join();
++    }
++};
++
++ggml_rolling_session * ggml_unified_new(size_t slots,size_t ready,size_t cap,bool window) try {
++    if (slots<2 || slots>8 || !ready || ready>slots || !cap || cap>SIZE_MAX/slots) {return nullptr;}
++    auto s=std::make_unique<ggml_rolling_session>(slots,window ? slots : ready,slots*cap);
++    s->retired_staging.resize(slots);
++    s->unified=std::make_shared<ggml_unified_driver>(*s,cap,window);
++    s->unified->start();
++    return s.release();
++} catch (const std::exception &) {return nullptr;}
+diff --git a/src/llama-chunk-memory.h b/src/llama-chunk-memory.h
+new file mode 100644
+index 0000000..52ae073
+--- /dev/null
++++ b/src/llama-chunk-memory.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++#include "llama-memory-hybrid.h"
++
++llama_memory_context_ptr llama_prepare_hybrid_chunks(llama_memory_hybrid & memory, std::vector<llama_ubatch> chunks);
+diff --git a/src/llama-chunk-plan.h b/src/llama-chunk-plan.h
+new file mode 100644
+index 0000000..9e81abe
+--- /dev/null
++++ b/src/llama-chunk-plan.h
+@@ -0,0 +1,139 @@
++#pragma once
++#include "llama-wave-plan.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <fstream>
++#include <limits>
++#include <numeric>
++#include <sstream>
++#include <string>
++#include <vector>
++
++// One entry is a complete, profiled v3 window. Times are in milliseconds.
++struct llama_chunk_action {
++    std::vector<uint32_t> chunks;
++    uint32_t span = 0;
++    double base = 0, per_k = 0, final_delta = 0, residual = 0;
++    double route_low = 0, route_high = 0, route_ms = 0;
++
++    double cost(uint32_t prefix, bool final, double unique = -1) const {
++        const double route = unique < 0 ? 0 : route_ms * (std::clamp(unique, route_low, route_high) - (route_low + route_high)/2);
++        return std::max(0.01, base + per_k * prefix / 1000.0 + (final ? final_delta : 0.0) + residual + route);
++    }
++};
++
++struct llama_chunk_plan {
++    std::vector<llama_chunk_action> actions;
++    std::vector<uint32_t> replay;
++    llama_wave_model::plan waves;
++    uint32_t reserve, width, total;
++    size_t cursor = 0;
++    int selected = -1;
++    bool feedback = false;
++    double unique = -1;
++
++    llama_chunk_plan(uint32_t r, uint32_t w, uint32_t n) : reserve(r), width(w), total(n) {}
++
++    bool parse_sizes(const std::string & text, std::vector<uint32_t> & out, uint32_t & sum) const {
++        if (text.empty() || text.back() == ',') { return false; }
++        std::istringstream list(text);
++        std::string field;
++        while (std::getline(list, field, ',')) {
++            if (field.empty() || field.find_first_not_of("0123456789") != std::string::npos) { return false; }
++            uint64_t c = 0;
++            for (char ch : field) {
++                c = c * 10 + (ch-'0');
++                if (c > reserve) { return false; }
++            }
++            if (c == 0 || c > UINT32_MAX - sum) { return false; }
++            sum += (uint32_t)c;
++            out.push_back((uint32_t)c);
++        }
++        return true;
++    }
++
++    bool load(const char * file, const char * sizes, uint32_t ctx = 0, uint32_t batch = 0) {
++        if (sizes && *sizes) {
++            uint32_t sum = 0;
++            return parse_sizes(sizes, replay, sum) && sum == total;
++        }
++        if (!file || !*file) { return false; }
++        std::ifstream input(file);
++        std::string line, signature;
++        uint32_t calibrated_reserve, calibrated_width, calibrated_ctx, calibrated_batch;
++        if (!std::getline(input, line)) { return false; }
++        std::istringstream header(line);
++        if (!(header >> signature >> calibrated_reserve >> calibrated_width >> calibrated_ctx >> calibrated_batch) ||
++                reserve != calibrated_reserve || width != calibrated_width ||
++                calibrated_ctx != ctx || calibrated_batch != batch) { return false; }
++        if (signature == "myllama-wave-v1" || signature == "myllama-wave-v2") {
++            llama_wave_model model;
++            if (!model.load(input,reserve,width)) { return false; }
++            waves=model.solve(total,reserve,width);
++            if (signature == "myllama-wave-v2") {
++                waves=model.budget_search(total,reserve,width,std::move(waves));
++            }
++            return !waves.empty();
++        }
++        if (signature != "myllama-v4") { return false; }
++        while (std::getline(input, line)) {
++            if (line.empty() || line.front() == '#') { continue; }
++            std::istringstream row(line);
++            llama_chunk_action a;
++            std::string spec, extra;
++            if (!(row >> spec >> a.base >> a.per_k >> a.final_delta) ||
++                !std::isfinite(a.base) || a.base <= 0 || !std::isfinite(a.per_k) || !std::isfinite(a.final_delta) ||
++                !parse_sizes(spec, a.chunks, a.span) || a.chunks.size() < 2 || a.chunks.size() > width) { return false; }
++            if (!(row >> std::ws).eof() && (!(row >> a.route_low >> a.route_high >> a.route_ms) ||
++                !std::isfinite(a.route_low) || !std::isfinite(a.route_high) || !std::isfinite(a.route_ms) ||
++                a.route_low < 0 || a.route_high > 256 || a.route_low > a.route_high || row >> extra)) { return false; }
++            actions.push_back(std::move(a));
++        }
++        return !actions.empty();
++    }
++
++    int best(uint32_t prefix) const {
++        if (prefix >= total || actions.empty()) { return -1; }
++        uint32_t step = 0;
++        for (const auto & a : actions) { step = std::gcd(step, a.span); }
++        const uint32_t remaining = total - prefix;
++        if (remaining % step) { return -1; }
++        std::vector<double> value(remaining / step + 1, std::numeric_limits<double>::infinity());
++        value.back() = 0;
++        int first = -1;
++        for (int i = int(value.size()) - 2; i >= 0; --i) {
++            const uint32_t offset = prefix + i * step;
++            for (size_t k = 0; k < actions.size(); ++k) {
++                const auto & a = actions[k];
++                if (a.span > total - offset) { continue; }
++                const double time = a.cost(offset, a.span == total - offset, unique) + value[i + a.span / step];
++                if (time < value[i]) {
++                    value[i] = time;
++                    if (i == 0) { first = int(k); }
++                }
++            }
++        }
++        return first;
++    }
++
++    std::vector<uint32_t> next(uint32_t prefix) {
++        if (!waves.empty()) { return cursor < waves.size() ? waves[cursor++] : std::vector<uint32_t>{}; }
++        if (!replay.empty()) {
++            const size_t end = std::min(cursor + width, replay.size());
++            std::vector<uint32_t> result(replay.begin() + cursor, replay.begin() + end);
++            cursor = end;
++            return result;
++        }
++        selected = best(prefix);
++        return selected >= 0 ? actions[selected].chunks : std::vector<uint32_t>{};
++    }
++
++    void observe(uint32_t prefix, bool final, double ms) {
++        if (feedback && selected >= 0) {
++            auto & a = actions[selected];
++            a.residual += 0.5 * (ms - a.cost(prefix, final, unique));
++        }
++    }
++};
+diff --git a/src/llama-prefill-executor-policy.h b/src/llama-prefill-executor-policy.h
+new file mode 100644
+index 0000000..df6edfc
+--- /dev/null
++++ b/src/llama-prefill-executor-policy.h
+@@ -0,0 +1,111 @@
++#pragma once
++
++#include "llama-wave-plan.h"
++#include <array>
++#include <fstream>
++
++// Bound the short path by a measured graph count and the physical reserve.
++struct llama_prefill_executor_policy {
++    struct action {
++        std::string path;
++        uint32_t horizon = 4, water = 2;
++    };
++    uint32_t low = 0, high = 0, max_blocks = 0, align = 0, spill_rows = 0;
++    action short_batch, middle_batch, long_batch;
++
++    static std::vector<uint32_t> small_window(uint32_t n, uint32_t cap, uint32_t width,
++            const std::array<llama_wave_model::stage,3> & rank, const char * file) {
++        std::ifstream in(file);
++        std::array<double,6> weights{};
++        std::string tag;
++        if (!(in>>tag) || tag!="short-cost-v1") {return {};}
++        for (auto & w:weights) {
++            if (!(in>>w) || !std::isfinite(w) || w<=0) {return {};}
++        }
++        if (!(in>>std::ws).eof()) {return {};}
++        double best=std::numeric_limits<double>::infinity();
++        uint32_t selected=0;
++        auto score=[&](uint32_t bulk) {
++            if (!bulk || uint64_t(bulk)*width<n) {return;}
++            std::array<double,3> finish{};
++            for (uint32_t p=0;p<n;) {
++                const auto c=std::min(n-p,bulk);
++                const double x=std::clamp(std::log2(c/32.),0.,5.);
++                const size_t i=std::min<size_t>(4,size_t(x));
++                const double w=weights[i]+(x-i)*(weights[i+1]-weights[i]);
++                double upstream=0;
++                for (size_t j=0;j<rank.size();++j) {
++                    finish[j]=std::max(upstream,finish[j])+w*rank[j].time(c,p);
++                    upstream=finish[j];
++                }
++                p+=c;
++            }
++            if (finish.back()<best || (finish.back()==best && bulk>selected)) {
++                best=finish.back();selected=bulk;
++            }
++        };
++        const uint32_t upper=std::min(n,cap);
++        for (uint32_t c=8;c<upper;c+=c<256?8:32) {score(c);}
++        score(upper);
++        if (!selected) {return {};}
++        std::vector<uint32_t> sizes(n/selected,selected);
++        if (n%selected) {sizes.push_back(n%selected);}
++        return sizes;
++    }
++
++    bool load(const char * file, uint32_t reserve, uint32_t width, uint32_t ctx, uint32_t batch) {
++        std::ifstream in(file);
++        std::string version;
++        uint32_t r, w, c, b;
++        if (!(in >> version >> r >> w >> c >> b >> low >> high >> max_blocks >> align) ||
++                version != "prefill-executor-v1" || r != reserve || w != width || c != ctx || b != batch ||
++                low == 0 || low > high || max_blocks < 2 || max_blocks > width || align == 0 || align > reserve) {
++            return false;
++        }
++        for (auto * a : {&short_batch, &middle_batch, &long_batch}) {
++            if (!(in >> a->path >> a->horizon >> a->water) ||
++                    (a->path != "rolling" && a->path != "window" && a->path != "legacy") ||
++                    a->horizon < 1 || a->horizon > 8 || a->water == 0 || a->water >= width - 1) {
++                return false;
++            }
++        }
++        in >> std::ws;
++        spill_rows = 0;
++        if (!in.eof()) {
++            std::string tag;
++            if (!(in >> tag >> spill_rows) || tag != "spill_rows" || spill_rows > reserve) { return false; }
++            in >> std::ws;
++        }
++        return in.eof() && long_batch.path != "window";
++    }
++
++    std::vector<uint32_t> one_window(uint32_t n, uint32_t reserve, uint32_t limit,
++            const std::array<llama_wave_model::stage,3> & rank, bool include_native=false) const {
++        double best = std::numeric_limits<double>::infinity();
++        std::vector<uint32_t> result;
++        if (include_native && n<=reserve) {
++            best=0;
++            for (const auto & stage : rank) {best+=stage.time(n,0);}
++            result={n};
++        }
++        for (uint32_t m = 2; m <= limit; ++m) {
++            const uint64_t quantum = uint64_t(m)*align;
++            const uint64_t size = ((uint64_t(n)+quantum-1)/quantum)*align;
++            if (size > reserve || size*(m-1) >= n) { continue; }
++            std::vector<uint32_t> sizes(m, uint32_t(size));
++            sizes.back() = uint32_t(n-size*(m-1));
++            std::array<double,3> finish{};
++            uint32_t prefix = 0;
++            for (auto s : sizes) {
++                double upstream = 0;
++                for (size_t j = 0; j < rank.size(); ++j) {
++                    finish[j] = std::max(upstream,finish[j])+rank[j].time(s,prefix);
++                    upstream = finish[j];
++                }
++                prefix += s;
++            }
++            if (finish.back() < best) { best = finish.back(); result = std::move(sizes); }
++        }
++        return result;
++    }
++};
+diff --git a/src/llama-rolling-plan.h b/src/llama-rolling-plan.h
+new file mode 100644
+index 0000000..4e8d534
+--- /dev/null
++++ b/src/llama-rolling-plan.h
+@@ -0,0 +1,222 @@
++#pragma once
++
++#include "ggml-pipeline-scratch.h"
++#include "llama-wave-plan.h"
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <fstream>
++#include <map>
++#include <numeric>
++#include <sstream>
++
++struct llama_rolling_plan {
++    using clocks = std::array<double,3>;
++    struct block { uint32_t prefix, size; };
++    struct resources {
++        clocks free{};
++        std::array<double,8> rank0_start{}, release{};
++        size_t blocks=0;
++        double host=0;
++    };
++    struct path { uint32_t pos, first; resources calendar; double finish; bool mixed=false; };
++    struct features { double experts=0, tiles=0; };
++
++    std::array<llama_wave_model::stage,3> rank{};
++    std::array<double,256> prior{}, posterior{};
++    std::map<uint32_t,features> prior_cache, observed_cache;
++    std::vector<block> committed;
++    // Optional contiguous sequence runs in a mixed batch. Row indices remain in input order.
++    std::vector<uint32_t> stop_at, position;
++    std::vector<int32_t> sequence;
++    int32_t sample_sequence=-1;
++    uint32_t physical_slots=0;
++    uint32_t total=0, cap=0, width=0, horizon=4, water=2, tile=0, sample_end=0;
++    double beta=0, gamma=0;
++    std::array<double,8> setup_history{};
++    size_t setups=0;
++    double setup_ms=0;
++    bool sample=false, control=false;
++    bool layout_water=false, preview_mixed=false, queued_dispatch=false;
++    uint32_t blind_choice=0;
++
++    bool load(const char * file,uint32_t n,uint32_t reserve,uint32_t slots,uint32_t ctx,uint32_t batch,uint32_t owned_limit=0) {
++        if (!file || slots<3 || slots>8 || horizon<1 || horizon>8 || water==0 ||
++            (owned_limit ? (owned_limit<2 || owned_limit>slots || water>owned_limit) : water>=slots-1)) {return false;}
++        std::ifstream in(file);
++        std::string header;
++        unsigned r,w,k,b;
++        if (!(in>>header>>r>>w>>k>>b) || header!="rolling-v1" || r!=reserve || w!=slots || k!=ctx || b!=batch) {return false;}
++        for (auto & s:rank) {
++            if (!(in>>s.fixed>>s.per_k>>s.attention) || !(s.fixed>=0 && s.per_k>0 && s.attention>=0) ||
++                !std::isfinite(s.fixed+s.per_k+s.attention)) {return false;}
++        }
++        if (!(in>>tile>>beta>>gamma) || tile<1 || tile>128 || !(beta>=0 && gamma>=0) || !std::isfinite(beta+gamma)) {return false;}
++        double sum=0;
++        for (auto & v:prior) {
++            if (!(in>>v) || !(v>=0 && v<=1)) {return false;}
++            sum+=v;
++        }
++        if (std::abs(sum-8)>0.001 || !(in>>std::ws).eof()) {return false;}
++        total=n; cap=reserve; width=slots; physical_slots=owned_limit ? owned_limit : slots-1; posterior=prior;
++        return true;
++    }
++
++    void observe(const ggml_rolling_snapshot & s,uint32_t p) {
++        if (!s.sample_rows || s.sample_end<=sample_end || s.sample_end>p || s.sample_rows>128) {return;}
++        if (std::accumulate(s.histogram,s.histogram+256,0u)!=8*s.sample_rows ||
++            *std::max_element(s.histogram,s.histogram+256)>s.sample_rows) {return;}
++        for (size_t i=0;i<256;++i) {posterior[i]=(s.histogram[i]+128*prior[i])/(128+s.sample_rows);}
++        sample_end=s.sample_end;
++        sample_sequence=sequence.empty() ? 0 : sequence.at(sample_end-1);
++        observed_cache.clear();
++    }
++
++    features estimate(uint32_t c,const std::array<double,256> & prob) const {
++        features result;
++        for (double p:prob) {
++            if (p<=0) {continue;}
++            if (p>=1) {++result.experts;result.tiles+=(c+tile-1)/tile;continue;}
++            result.experts-=std::expm1(c*std::log1p(-p));
++            if (gamma==0) {continue;}
++            // Normalize a binomial around its mode, avoiding underflow at either endpoint.
++            const unsigned mode=std::min(c,static_cast<unsigned>((c+1)*p));
++            double mass=1, moment=(mode+tile-1)/tile, term=1;
++            for (unsigned k=mode;k>0;--k) {
++                term*=k*(1-p)/((c-k+1)*p);
++                mass+=term; moment+=term*((k-1+tile-1)/tile);
++                if (term<1e-12) {break;}
++            }
++            term=1;
++            for (unsigned k=mode;k<c;++k) {
++                term*=(c-k)*p/((k+1)*(1-p));
++                mass+=term; moment+=term*((k+1+tile-1)/tile);
++                if (term<1e-12) {break;}
++            }
++            result.tiles+=moment/mass;
++        }
++        return result;
++    }
++
++    double duration(size_t j,uint32_t p,uint32_t c,bool informed) {
++        const double base=rank[j].time(c,position.empty()?p:position.at(p));
++        if (!informed || j!=1 || !sample_end || c<256 || c>1024 ||
++            (!sequence.empty() && sequence.at(p)!=sample_sequence)) {return base;}
++        if (!prior_cache.count(c)) {prior_cache[c]=estimate(c,prior);}
++        if (!observed_cache.count(c)) {observed_cache[c]=estimate(c,posterior);}
++        const auto a=observed_cache[c], b=prior_cache[c];
++        const double confidence=std::exp(-double(p>sample_end?p-sample_end:0)/2048);
++        return std::max(0.01,base+confidence*(beta*(a.experts-b.experts)+gamma*(a.tiles-b.tiles)));
++    }
++
++    void prepared(double ms) {
++        setup_history[setups++%setup_history.size()]=ms;
++        auto sorted=setup_history;
++        const size_t count=std::min(setups,sorted.size());
++        std::sort(sorted.begin(),sorted.begin()+count);
++        setup_ms=sorted[(count-1)/2];
++    }
++    void append(resources & r,uint32_t p,uint32_t c,bool informed) {
++        const size_t capacity=physical_slots;
++        const size_t slot=r.blocks%capacity;
++        const double watermark=r.blocks>=water ? r.rank0_start[(r.blocks-water)%capacity] : 0;
++        r.host=std::max({r.host,r.release[slot],watermark})+setup_ms;
++        r.rank0_start[slot]=std::max(r.free[0],r.host);
++        r.free[0]=r.rank0_start[slot]+duration(0,p,c,informed);
++        r.free[1]=std::max(r.free[0],r.free[1])+duration(1,p,c,informed);
++        r.free[2]=std::max(r.free[1],r.free[2])+duration(2,p,c,informed);
++        r.release[slot]=r.free[2];
++        ++r.blocks;
++    }
++
++    resources backlog(const ggml_rolling_snapshot & state,int64_t now) {
++        resources r;
++        // Skip finished ranks of earlier blocks. Estimate the remainder of the
++        // most recently submitted stage with the controller's monotonic clock.
++        for (size_t i=0;i<committed.size();++i) {
++            const auto b=committed[i];
++            double upstream=0;
++            size_t slot=i%physical_slots;
++            r.rank0_start[slot]=0;
++            for (size_t j=0;j<3;++j) {
++                if (i+1<=state.completed[j] || (!queued_dispatch && i+1<state.started[j])) {continue;}
++                double work=duration(j,b.prefix,b.size,false);
++                if (i+1==state.started[j] && (!queued_dispatch || state.started[j]==state.completed[j]+1)) {
++                    work=std::max(0.,work-(now-state.started_us[j])/1000.);
++                }
++                if (!j && i+1>state.started[j]) {r.rank0_start[slot]=r.free[j];}
++                r.free[j]=std::max(upstream,r.free[j])+work;
++                upstream=r.free[j];
++            }
++            r.release[slot]=upstream;
++            ++r.blocks;
++        }
++        return r;
++    }
++
++    double terminal(path s,bool informed) {
++        while (s.pos<total) {
++            unsigned c=std::min(cap,(stop_at.empty()?total:stop_at[s.pos])-s.pos);
++            append(s.calendar,s.pos,c,informed);
++            s.pos+=c;
++        }
++        return s.calendar.free[2];
++    }
++
++    path search(uint32_t p,resources t,bool informed,uint32_t forced_first=0) {
++        std::vector<path> beam{{p,0,t,0}};
++        for (unsigned h=0;h<horizon;++h) {
++            std::vector<path> next;
++            for (const auto & parent:beam) {
++                if (parent.pos==total) {next.push_back(parent);continue;}
++                unsigned previous=0;
++                for (unsigned nominal : {256u,512u,768u,cap}) {
++                    const unsigned limit=(stop_at.empty()?total:stop_at[parent.pos])-parent.pos;
++                    const unsigned c=std::min({nominal,cap,limit});
++                    if (c==previous || (h==0 && forced_first && c!=forced_first)) {continue;}
++                    previous=c;
++                    path child{parent.pos+c,h?parent.first:c,parent.calendar,0};
++                    child.mixed=parent.mixed || (layout_water && child.pos<total && c!=child.first);
++                    append(child.calendar,parent.pos,c,informed);
++                    if (child.pos==total || h+1==horizon || horizon>4) {
++                        child.finish=terminal(child,informed);
++                    }
++                    next.push_back(child);
++                }
++            }
++            if (h+1==horizon || horizon>4) {
++                std::stable_sort(next.begin(),next.end(),[](const path & a,const path & b){return a.finish<b.finish;});
++            }
++            // Up to four steps, retain the complete Bellman frontier (at most 4^4).
++            // Longer horizons use a width-eight beam to bound controller CPU and memory.
++            if (horizon>4 && next.size()>8) {next.resize(8);}
++            beam.swap(next);
++        }
++        return beam.front();
++    }
++
++    uint32_t next(uint32_t p,const ggml_rolling_snapshot & s,int64_t now) {
++        observe(s,p);
++        auto t=backlog(s,now);
++        const auto blind=search(p,t,false);
++        blind_choice=blind.first;
++        preview_mixed=blind.mixed;
++        if (!control || !sample_end) {return blind_choice;}
++        auto best=search(p,t,true);
++        if (best.first==blind_choice) {return blind_choice;}
++        auto reference=search(p,t,true,blind_choice);
++        return best.finish+1.0<reference.finish ? best.first : blind_choice;
++    }
++
++    size_t mixed_water_floor(const ggml_rolling_snapshot & s,uint32_t p,uint32_t c) {
++        if (!layout_water || p+c>=total) {return 1;}
++        bool mixed=preview_mixed;
++        for (size_t i=s.completed[2];!mixed && i<committed.size();++i) {
++            mixed=committed[i].size!=c;
++        }
++        if (!mixed) {return 1;}
++        const double t0=duration(0,p,c,false);
++        const double coverage=1+(duration(1,p,c,false)+duration(2,p,c,false))/t0;
++        return size_t(std::min(double(width-2),std::ceil(coverage)));
++    }
++};
+diff --git a/src/llama-wave-plan.h b/src/llama-wave-plan.h
+new file mode 100644
+index 0000000..1d04606
+--- /dev/null
++++ b/src/llama-wave-plan.h
+@@ -0,0 +1,261 @@
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <istream>
++#include <limits>
++#include <utility>
++#include <vector>
++
++// Two free times suffice at a controller window boundary. The middle device has
++// finished its boundary read, but the output rank can still be running.
++struct llama_wave_model {
++    struct stage {
++        double fixed, per_k, attention;
++        double time(uint32_t c, uint32_t prefix) const {
++            return fixed + (c / 1024.0)*(per_k + attention*(prefix + 0.5*c)/4096.0);
++        }
++    };
++    using chunks = std::vector<uint32_t>;
++    using plan = std::vector<chunks>;
++    struct label { double middle, last; size_t parent, slot; };
++    std::array<stage,3> ranks{};
++    double setup = 0, per_block = 0, margin = 0;
++    uint32_t low = 0, high = 0, baseline_width = 0;
++    std::vector<std::pair<uint32_t,uint32_t>> anchors;
++
++    bool load(std::istream & in, uint32_t reserve, uint32_t width) {
++        if (!(in >> low >> high >> baseline_width >> setup >> per_block >> margin) ||
++                low == 0 || high < low || baseline_width < 2 || baseline_width > width ||
++                !(setup >= 0 && per_block >= 0 && margin >= 0 && margin < 1)) { return false; }
++        for (auto & r : ranks) {
++            if (!(in >> r.fixed >> r.per_k >> r.attention) ||
++                    !(r.fixed >= 0 && r.per_k > 0 && r.attention >= 0)) { return false; }
++        }
++        for (;;) {
++            in >> std::ws;
++            if (in.eof()) { break; }
++            uint32_t n,c;
++            if (!(in >> n >> c) || n == 0 || c == 0 || c > reserve ||
++                (!anchors.empty() && n <= anchors.back().first)) { return false; }
++            anchors.emplace_back(n,c);
++        }
++        return !anchors.empty() && anchors.front().first <= low && anchors.back().first >= high;
++    }
++
++    uint32_t incumbent(uint32_t n) const {
++        auto r=std::lower_bound(anchors.begin(),anchors.end(),n,[](const auto & a,uint32_t v){return a.first<v;});
++        if (r==anchors.begin() || r->first==n) { return r->second; }
++        auto l=r-1;
++        const double mix=double(n-l->first)/(r->first-l->first);
++        return std::max(1L,std::lround(l->second*(1-mix)+r->second*mix));
++    }
++
++    static chunks fixed_chunks(uint32_t n,uint32_t c) {
++        chunks a(n/c,c);
++        if (n%c) { a.push_back(n%c); }
++        return a;
++    }
++
++    using clocks = std::pair<double,double>;
++    // Cost of a window starting with both devices free at zero, and the amount
++    // of work it adds on the output rank if that rank is already occupied.
++    std::array<double,3> edge(const chunks & c,uint32_t prefix) const {
++        double first=0,middle=0,last=0,work=0;
++        for (auto size:c) {
++            first+=ranks[0].time(size,prefix);
++            middle=std::max(first,middle)+ranks[1].time(size,prefix);
++            const double t=ranks[2].time(size,prefix);
++            last=std::max(middle,last)+t;
++            work+=t;
++            prefix+=size;
++        }
++        const double host=setup+per_block*c.size();
++        return {host+middle,host+last,work};
++    }
++
++    static clocks append(clocks prev,const std::array<double,3> & e) {
++        return {prev.first+e[0],std::max(prev.first+e[1],prev.second+e[2])};
++    }
++
++    double finish(const plan & p) const {
++        uint32_t offset=0;
++        clocks free{};
++        for (const auto & c:p) {
++            free=append(free,edge(c,offset));
++            for (auto size:c) { offset+=size; }
++        }
++        return free.second;
++    }
++
++    static chunks even(uint32_t tokens,uint32_t blocks,uint32_t cap) {
++        chunks c;
++        uint32_t used=0;
++        for (uint32_t i=0;i<blocks;++i) {
++            const uint32_t left=blocks-i-1;
++            const uint32_t min_size=std::max<int64_t>(1,int64_t(tokens)-used-int64_t(left)*cap);
++            const uint32_t max_size=std::min(cap,tokens-used-left);
++            const int64_t goal=std::llround(double(i+1)*tokens/(blocks*16))*16;
++            const uint32_t size=std::clamp<int64_t>(goal-used,min_size,max_size);
++            c.push_back(size);
++            used+=size;
++        }
++        return c;
++    }
++
++    // Choose the token budget and block count separately for every window.
++    // Intermediate boundaries are on the grid; the last one is exactly n.
++    plan budget_search(uint32_t n,uint32_t cap,uint32_t width,plan incumbent_plan) const {
++        constexpr uint32_t grid=128;
++        constexpr uint32_t minimum=256;
++        if (incumbent_plan.empty() || n<=uint64_t(width)*cap || n>16384) { return incumbent_plan; }
++        auto full=partition(fixed_chunks(n,cap),width,true);
++        const double ref=partition(fixed_chunks(n,incumbent(n)),baseline_width,true).first;
++        if (full.first<ref*(1-margin) && full.first<=finish(incumbent_plan)*(1+margin)) {
++            incumbent_plan=std::move(full.second);
++        }
++        struct entry { clocks free; size_t pred,slot; uint32_t blocks; };
++        const size_t end=(n+grid-1)/grid;
++        std::vector<std::vector<entry>> states(end+1);
++        states[0].push_back({{},0,0,0});
++        for (size_t i=0;i<end;++i) {
++            if (states[i].empty()) { continue; }
++            const uint32_t p=i*grid;
++            for (size_t j=i+1;j<=end;++j) {
++                const uint32_t tokens=std::min<uint32_t>(n,j*grid)-p;
++                if (tokens>uint64_t(cap)*width) { break; }
++                for (uint32_t m=std::max(2u,(tokens-1)/cap+1); m<=std::min(width,tokens/minimum); ++m) {
++                    const auto e=edge(even(tokens,m,cap),p);
++                    auto & next=states[j];
++                    for (size_t k=0;k<states[i].size();++k) {
++                        const auto f=append(states[i][k].free,e);
++                        if (std::any_of(next.begin(),next.end(),[&](const entry & v) {
++                            return v.free.first<=f.first && v.free.second<=f.second;
++                        })) { continue; }
++                        next.erase(std::remove_if(next.begin(),next.end(),[&](const entry & v) {
++                            return f.first<=v.free.first && f.second<=v.free.second;
++                        }),next.end());
++                        next.push_back({f,i,k,m});
++                    }
++                }
++            }
++        }
++        const auto & final=states.back();
++        auto selected=std::min_element(final.begin(),final.end(),[](const entry & a,const entry & b){
++            return a.free.second<b.free.second;
++        });
++        if (selected==final.end() || selected->free.second>=finish(incumbent_plan)*(1-margin)) { return incumbent_plan; }
++        plan result;
++        for (size_t pos=end;pos;) {
++            result.push_back(even(std::min<uint32_t>(n,pos*grid)-selected->pred*grid,selected->blocks,cap));
++            pos=selected->pred;
++            selected=states[pos].begin()+selected->slot;
++        }
++        std::reverse(result.begin(),result.end());
++        return result;
++    }
++
++    // Optimize cuts of this token partition. At a fixed position a label which
++    // finishes both devices earlier dominates for every subsequent window.
++    std::pair<double,plan> partition(const chunks & c, uint32_t width, bool fixed_cuts) const {
++        const size_t m=c.size();
++        std::vector<std::vector<label>> states(m+1);
++        states[0].push_back({0,0,0,0});
++        uint32_t prefix=0;
++        for (size_t i=0; i<m; prefix+=c[i++]) {
++            if (states[i].empty()) { continue; }
++            double first=0, middle=0, last=0, last_work=0;
++            uint32_t offset=prefix;
++            const size_t end=std::min(m,i+width);
++            for (size_t j=i; j<end; ++j) {
++                first+=ranks[0].time(c[j],offset);
++                middle=std::max(first,middle)+ranks[1].time(c[j],offset);
++                const double t=ranks[2].time(c[j],offset);
++                last=std::max(middle,last)+t;
++                last_work+=t;
++                offset+=c[j];
++                if (fixed_cuts && j+1!=end) { continue; }
++                // A singleton uses the legacy graph path; allow it only in the fixed reference.
++                if (!fixed_cuts && j==i) { continue; }
++                const double prepare=setup+(j-i+1)*per_block;
++                auto & next=states[j+1];
++                for (size_t k=0; k<states[i].size(); ++k) {
++                    const auto & prev=states[i][k];
++                    const double start=prev.middle+prepare;
++                    label cur{start+middle,std::max(start+last,prev.last+last_work),i,k};
++                    if (std::any_of(next.begin(),next.end(),[&](const label & a){
++                        return a.middle<=cur.middle && a.last<=cur.last;
++                    })) { continue; }
++                    next.erase(std::remove_if(next.begin(),next.end(),[&](const label & a){
++                        return cur.middle<=a.middle && cur.last<=a.last;
++                    }),next.end());
++                    next.push_back(cur);
++                }
++            }
++        }
++        if (states[m].empty()) { return {std::numeric_limits<double>::infinity(),{}}; }
++        auto best=std::min_element(states[m].begin(),states[m].end(),[](const label & a,const label & b){return a.last<b.last;});
++        const double time=best->last;
++        plan windows;
++        for (size_t pos=m; pos;) {
++            windows.emplace_back(c.begin()+best->parent,c.begin()+pos);
++            pos=best->parent;
++            best=states[pos].begin()+best->slot;
++        }
++        std::reverse(windows.begin(),windows.end());
++        return {time,std::move(windows)};
++    }
++
++    // Shapes have bounded endpoints to test the gain from faster fill/drain.
++    // Redistribute the balance over all unclipped blocks, preserving their weights.
++    static chunks shape(uint32_t n, uint32_t m, uint32_t cap, double head, double tail) {
++        std::vector<double> w(m,1.0);
++        w.front()=head; w.back()=tail;
++        double lo=0,hi=cap/std::min(head,tail);
++        for (int i=0;i<32;++i) {
++            const double scale=(lo+hi)/2;
++            double count=0;
++            for (auto x:w) { count+=std::min<double>(cap,scale*x); }
++            if (count<n) { lo=scale; } else { hi=scale; }
++        }
++        uint32_t used=0;
++        double target=0;
++        chunks result;
++        for (uint32_t i=0;i<m;++i) {
++            target+=std::min<double>(cap,hi*w[i]);
++            const uint32_t left=m-i-1;
++            const uint32_t minimum=std::max<int64_t>(1,int64_t(n)-used-int64_t(left)*cap);
++            const uint32_t maximum=std::min(cap,n-used-left);
++            const auto wanted=int64_t(std::llround((target-used)/16.0))*16;
++            const auto value=uint32_t(std::clamp<int64_t>(wanted,minimum,maximum));
++            result.push_back(value);
++            used+=value;
++        }
++        return result;
++    }
++
++    plan solve(uint32_t n,uint32_t cap,uint32_t width) const {
++        if (n<anchors.front().first || n>high) { return {}; }
++        if (n<low) {
++            // Short inputs have measured fixed-size anchors. Keep their shapes
++            // outside the longer-window timing regression's calibration range.
++            return partition(fixed_chunks(n,incumbent(n)),baseline_width,true).second;
++        }
++        const uint32_t min_blocks=(n-1)/cap+1;
++        // The calibrated Jetson ranges have at most 32 blocks. Bound controller work.
++        if (min_blocks>32 || (n-1)/incumbent(n)+1>64) { return {}; }
++        const auto baseline=fixed_chunks(n,incumbent(n));
++        auto reference=partition(baseline,baseline_width,true);
++        auto best=partition(baseline,width,false);
++        const uint32_t max_blocks=std::min(n,2*min_blocks+4);
++        for (uint32_t m=std::max(2u,min_blocks);m<=max_blocks;++m) {
++            for (auto edges : {std::pair<double,double>{1,1},{0.65,1},{1,0.65},{0.65,0.65}}) {
++                auto proposal=partition(shape(n,m,cap,edges.first,edges.second),width,false);
++                if (proposal.first<best.first) { best=std::move(proposal); }
++            }
++        }
++        return best.first < reference.first*(1-margin) ? std::move(best.second) : std::move(reference.second);
++    }
++};
+diff --git a/tests/test-rpc-prefill-pipeline.cpp b/tests/test-rpc-prefill-pipeline.cpp
+new file mode 100644
+index 0000000..ba00628
+--- /dev/null
++++ b/tests/test-rpc-prefill-pipeline.cpp
+@@ -0,0 +1,136 @@
++#include "../ggml/src/ggml-pipeline.h"
++#include "../ggml/src/ggml-rpc/mask-rows.h"
++#include "../ggml/src/ggml-backend-impl.h"
++#include "ggml.h"
++#include "ggml-backend.h"
++#include "ggml-cpu.h"
++
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++
++#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); std::abort(); } } while (false)
++
++template<typename T>
++static void test_mask_rows(T neg_inf) {
++    const std::array<T, 9> mask = {neg_inf, neg_inf, neg_inf, 0, neg_inf, neg_inf, 0, 0, 0};
++    std::vector<uint32_t> limits;
++    CHECK(rpc_pack_mask(mask.data(), 3, 3, neg_inf, limits));
++    CHECK((limits == std::vector<uint32_t>{0, 1, 3}));
++    std::array<T, 9> restored;
++    CHECK(rpc_unpack_mask(limits, 3, neg_inf, reinterpret_cast<uint8_t *>(restored.data())));
++    CHECK(mask == restored);
++    limits[1] = 4;
++    CHECK(!rpc_unpack_mask(limits, 3, neg_inf, reinterpret_cast<uint8_t *>(restored.data())));
++    restored = mask;
++    restored[1] = 0;
++    limits.clear();
++    CHECK(!rpc_pack_mask(restored.data(), 3, 3, neg_inf, limits));
++}
++
++static void test_queue() {
++    ggml_pipeline_queue q(3, 2, 128);
++    using result = ggml_pipeline_queue::admission;
++    using task = ggml_pipeline_queue::task;
++    CHECK(q.try_admit(0, 80) == result::unsupported);
++    CHECK(q.try_admit(1, 129) == result::unsupported);
++    CHECK(q.try_admit(1, 80, {{10, 1}, {20, 3}}) == result::accepted);
++    CHECK(q.try_admit(2, 64) == result::full);
++    CHECK(q.try_admit(1, 80) == result::duplicate);
++    CHECK(q.try_admit(2, 48, {{21, 4}}) == result::accepted);
++    CHECK(q.capacity().blocks == 0 && q.capacity().tokens == 0);
++    task a, b;
++    CHECK(q.submit(0, a) && a.block == 1);
++    CHECK(q.submit(0, b) && b.block == 2);
++    CHECK(!q.submit(1, a));
++    CHECK(!q.drained());
++    // The second network read completes first.
++    CHECK(q.produced(b) && q.visible(b));
++    CHECK(!q.submit(1, b));
++    CHECK(q.produced(a) && q.visible(a));
++    CHECK(!q.visible(a));
++    q.cancel(10);
++    for (size_t r = 1; r < 3; ++r) {
++        CHECK(q.submit(r, a) && a.block == 1);
++        CHECK(q.submit(r, b) && b.block == 2);
++        CHECK(q.produced(a) && q.visible(a));
++        CHECK(q.produced(b) && q.visible(b));
++    }
++    std::vector<ggml_pipeline_queue::output_row> rows;
++    CHECK(q.take_output(1, rows) && rows.size() == 1 && rows[0].request == 20 && rows[0].row == 3);
++    CHECK(!q.take_output(1, rows) && !q.drained());
++    CHECK(q.release(1));
++    CHECK(q.try_admit(3, 80) == result::accepted);
++    CHECK(!q.produced(a) && !q.visible(a));
++    CHECK(q.take_output(2, rows) && rows.size() == 1 && rows.front().request == 21);
++    CHECK(q.release(2));
++    for (size_t r = 0; r < 3; ++r) {
++        CHECK(q.submit(r, a) && a.block == 3);
++        CHECK(q.produced(a) && q.visible(a));
++    }
++    CHECK(q.take_output(3, rows) && q.release(3) && q.drained());
++}
++
++static void test_graphs(size_t count) {
++    std::array<ggml_backend_t, 3> backends;
++    for (auto & backend : backends) {
++        backend = ggml_backend_cpu_init();
++        ggml_backend_cpu_set_n_threads(backend, 1);
++    }
++    // Distinct host buffer types keep the scheduler's priority pass from folding all
++    // three CPU instances into one split. The kernels still run on real ggml tensors.
++    std::array<ggml_backend_buffer_type, 3> types;
++    std::array<ggml_backend_buffer_type_t, 3> bufts;
++    for (size_t r = 0; r < backends.size(); ++r) {
++        types[r] = *ggml_backend_cpu_buffer_type();
++        bufts[r] = &types[r];
++    }
++    std::vector<ggml_context *> ctx(count);
++    std::vector<ggml_backend_sched_t> plans(count);
++    std::vector<ggml_tensor *> out(count);
++    for (size_t b = 0; b < count; ++b) {
++        ctx[b] = ggml_init({1024*1024, nullptr, true});
++        plans[b] = ggml_backend_sched_new(backends.data(), bufts.data(), 3, 64, false, true);
++        auto input = ggml_new_tensor_1d(ctx[b], GGML_TYPE_F32, 5);
++        ggml_set_input(input);
++        auto x = input;
++        for (auto backend : backends) {
++            x = ggml_scale(ctx[b], x, 2.0f);
++            ggml_backend_sched_set_tensor_backend(plans[b], x, backend);
++        }
++        out[b] = x;
++        ggml_set_output(x);
++        auto graph = ggml_new_graph_custom(ctx[b], 64, false);
++        ggml_build_forward_expand(graph, x);
++        CHECK(ggml_backend_sched_alloc_graph(plans[b], graph));
++        CHECK(ggml_backend_sched_get_n_splits(plans[b]) == 3);
++        float values[5];
++        for (size_t i = 0; i < 5; ++i) { values[i] = float(10*b+i); }
++        ggml_backend_tensor_set(input, values, 0, sizeof(values));
++    }
++    ggml_backend_sched_t duplicate[2] = {plans[0], plans[0]};
++    CHECK(ggml_backend_sched_graph_compute_window(duplicate, 2) == GGML_STATUS_FAILED);
++    CHECK(ggml_backend_sched_graph_compute_window(nullptr, count) == GGML_STATUS_FAILED);
++    CHECK(ggml_backend_sched_graph_compute_window(plans.data(), count) == GGML_STATUS_SUCCESS);
++    for (size_t b = 0; b < count; ++b) {
++        float values[5];
++        ggml_backend_tensor_get(out[b], values, 0, sizeof(values));
++        for (size_t i = 0; i < 5; ++i) { CHECK(values[i] == 8*float(10*b+i)); }
++        ggml_backend_sched_free(plans[b]);
++        ggml_free(ctx[b]);
++    }
++    for (auto backend : backends) {
++        ggml_backend_free(backend);
++    }
++}
++
++int main() {
++    test_mask_rows<uint16_t>(0xfc00u);
++    test_mask_rows<uint32_t>(0xff800000u);
++    test_queue();
++    test_graphs(2);
++    test_graphs(3);
++    test_graphs(5);
++    test_graphs(8);
++    std::puts("queue ordering, backpressure, cancellation, late events and bounded multi-block ggml graphs passed");
++}

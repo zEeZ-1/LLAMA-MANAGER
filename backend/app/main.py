@@ -24,6 +24,7 @@ from .repositories.instances import InstanceRepository
 from .process.supervisor import ProcessSupervisor
 from .runtime.llama_cpp import LlamaCppAdapter
 from .runtime.myllama_v4 import MyLlamaV4Adapter
+from .runtime.myllama_v5 import MyLlamaV5Adapter
 from .services.instance_advice import recommend
 from .schemas.instance import ChatRequest, CreateInstance, RecommendInstance
 from .services.model_catalog import ModelCatalog
@@ -81,6 +82,7 @@ def create_app(settings: Settings | None = None):
                 adapters = {
                     "llama.cpp": LlamaCppAdapter(cfg, supervisor, client),
                     "myllama_v4": MyLlamaV4Adapter(cfg, supervisor, client),
+                    "myllama_v5": MyLlamaV5Adapter(cfg, supervisor, client),
                 }
                 resources = ResourceManager(remote, providers["local"])
                 app.state.resources = resources
@@ -236,10 +238,10 @@ def create_app(settings: Settings | None = None):
     @app.get("/api/v1/backends")
     async def backends():
         options = []
-        for key, label in (("llama.cpp", "llama.cpp"), ("myllama_v4", "myllama v4")):
-            reason = app.state.manager.adapters[key].availability()
+        for key, adapter in app.state.manager.adapters.items():
+            reason = adapter.availability()
             options.append(
-                {"id": key, "label": label, "available": reason is None, "reason": reason}
+                {"id": key, "label": adapter.label, "available": reason is None, "reason": reason}
             )
         return {"backends": options, "default": cfg.runtime.default_backend}
 
@@ -260,8 +262,8 @@ def create_app(settings: Settings | None = None):
                         node_id = worker["node_id"]
                         if node_id not in nodes:
                             nodes[node_id] = await node_detail(node_id)
-            if body.backend == "myllama_v4" and len(nodes) != 3:
-                raise ValueError("myllama v4 需要两台不同的远端 RPC 节点")
+            if isinstance(adapter, MyLlamaV4Adapter) and len(nodes) != 3:
+                raise ValueError(f"{adapter.label} 需要两台不同的远端 RPC 节点")
             return recommend(body.backend, config, model, nodes)
         except (ValueError, OSError) as exc:
             raise ManagerError("recommendation_unavailable", str(exc)) from exc

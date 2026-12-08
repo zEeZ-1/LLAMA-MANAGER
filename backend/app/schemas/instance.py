@@ -35,7 +35,7 @@ class InstanceConfig(BaseModel):
     vision_device_id: str = Field("cpu", max_length=128)
     image_max_tokens: int = Field(1024, ge=64, le=4096)
     context_size: int = Field(4096, ge=128, le=1048576)
-    batch_size: int = Field(512, ge=1, le=16384)
+    batch_size: int = Field(512, ge=1, le=32768)
     ubatch_size: int = Field(128, ge=1, le=8192)
     parallel: int = Field(1, ge=1, le=32)
     threads: int = Field(4, ge=1, le=1024)
@@ -58,7 +58,7 @@ class InstanceConfig(BaseModel):
         return self
 
 
-Backend = Literal["llama.cpp", "myllama_v4"]
+Backend = Literal["llama.cpp", "myllama_v4", "myllama_v5"]
 
 
 class RecommendInstance(BaseModel):

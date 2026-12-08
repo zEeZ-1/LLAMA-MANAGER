@@ -1,0 +1,123 @@
+--- frozen/llama-context.cpp
++++ phase9/llama-context.cpp
+@@ -11,7 +11,12 @@
+ extern "C" void dq_planned(ggml_rolling_session *,unsigned,unsigned,unsigned,double,int64_t,int64_t);
+ extern "C" void dq_prepared(ggml_rolling_session *,int64_t,int64_t);
+ #include "phase5-width.h"
+-#include "../src/multi_fref.hpp"
++
++static thread_local bool phase9_service_has_prompt = false;
++extern "C" __attribute__((visibility("default"))) void phase9_set_prompt_rows(int active) {
++    phase9_service_has_prompt = active != 0;
++}
++#include "/home/nvidia/llama-deploy/profiling/phase8-multi-fref-dp/src/multi_fref.hpp"
+ #include "llama-prefill-executor-policy.h"
+ #if defined(MYLLAMA_LEGACY_GGML_ABI)
+ #pragma weak ggml_backend_sched_alloc_retired
+@@ -2419,6 +2424,21 @@
+     std::map<llama_seq_id,std::vector<uint8_t>> recurrent_checkpoint;
+     bool rolling_eligible=rolling_file && rpc_topology && !getenv("GGML_PIPELINE_SERIAL") &&
+         model.arch==LLM_ARCH_QWEN35MOE && cparams.n_rs_seq==0 && n_tokens_all>=2;
++    // A batch with exactly one output row per sequence is decode-shaped.
++    if (rolling_eligible && !phase9_service_has_prompt && n_outputs_all == n_tokens_all) {
++        std::set<llama_seq_id> output_sequences;
++        for (const auto & token : batch_inp.tokens) {
++            if (token.seq_ids.size() != 1 || !output_sequences.insert(*token.seq_ids.begin()).second) {
++                break;
++            }
++        }
++        if (output_sequences.size() == n_tokens_all) {
++            rolling_eligible = false;
++            if (getenv("GGML_PIPELINE_TRACE")) {
++                LLAMA_LOG_INFO("b2 service decode-shaped: rows=%u us=%" PRId64 "\n", n_tokens_all, ggml_time_us());
++            }
++        }
++    }
+     if (rolling_eligible && unified) {
+         arena_count=rpc_prefill_window;
+         if (const char * p=getenv("MYLLAMA_UNIFIED_P")) {arena_count=std::strtoul(p,nullptr,10);}
+@@ -2552,14 +2572,21 @@
+                     p+=c;
+                 }
+             }
++            const auto phase9_begin = ggml_time_us();
+             synchronize();
++            size_t phase9_checkpoint_bytes = 0;
+             for (const auto & entry:original_end) {
+                 if (entry.second<0) {continue;}
+                 const auto bytes=state_seq_get_size(entry.first,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                 if (!bytes) {return -2;}
+                 auto & saved=recurrent_checkpoint[entry.first];
++                phase9_checkpoint_bytes += bytes;
+                 try {saved.resize(bytes);} catch (const std::bad_alloc &) {return -2;}
+                 if (state_seq_get_data(entry.first,saved.data(),bytes,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)!=bytes) {return -2;}
++            }
++            if (std::getenv("HQPC_PHASE9_TRACE")) {
++                LLAMA_LOG_INFO("phase9-checkpoint a=%" PRId64 " b=%" PRId64 " bytes=%zu\n",
++                               phase9_begin, ggml_time_us(), phase9_checkpoint_bytes);
+             }
+             if (unified) {
+                 graph_set_threads(true);
+@@ -2580,6 +2607,10 @@
+         }
+     }
+     const bool planned = !window_sizes.empty();
++    if (std::getenv("HQPC_PHASE9_TRACE")) {
++        LLAMA_LOG_INFO("phase9-route us=%" PRId64 " rows=%u outputs=%u path=%s mode=%s\n",
++                ggml_time_us(), n_tokens_all, n_outputs_all, stream ? "rolling" : "native", phase5.mode.c_str());
++    }
+     const bool native_chunk_reference=stream && getenv("MYLLAMA_ROLL_NATIVE_REFERENCE");
+ #if defined(__linux__) && defined(__GNUC__)
+     const bool route_sample = planned && myllama_v4_route_begin && myllama_v4_route_read && getenv("MYLLAMA_V4_SAMPLE");
+--- frozen/server-context.cpp
++++ phase9/server-context.cpp
+@@ -1,4 +1,5 @@
+ #include "server-context.h"
++extern "C" void phase9_set_prompt_rows(int active);
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -4601,17 +4602,43 @@
+         }
+ 
+         bool has_output = false;
++        bool has_prompt = false;
+         for (int i = off; i < off + batch.view.size(); ++i) {
+             has_output |= batch.tokens[i].output;
++            has_prompt |= batch.tokens[i].is_prompt;
+         }
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            const bool trace_p9 = std::getenv("HQPC_PHASE9_TRACE") != nullptr;
++            const auto batch_us = ggml_time_us();
++            if (trace_p9) {
++                const auto end = off + batch.view.size();
++                std::string record = "phase9-server-begin " + std::to_string(batch_us) + " " + std::to_string(batch.view.size());
++                for (int i = off; i < end;) {
++                    const auto & first = batch.tokens[i];
++                    unsigned outputs = 0;
++                    int j = i;
++                    while (j < end && batch.tokens[j].id_slot == first.id_slot &&
++                           batch.tokens[j].is_prompt == first.is_prompt) {
++                        outputs += batch.tokens[j++].output;
++                    }
++                    record += " " + std::to_string(first.id_slot) + ":" + (first.is_prompt ? "P" : "D") + ":" +
++                              std::to_string(j-i) + ":" + std::to_string(first.pos[0]) + ":" + std::to_string(outputs);
++                    i = j;
++                }
++                fprintf(stderr, "%s\n", record.c_str());
++            }
++            phase9_set_prompt_rows(has_prompt);
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
++            phase9_set_prompt_rows(0);
+             if (ret == 0 && has_output) {
+                 llama_synchronize(ctx_tgt);
++            }
++            if (trace_p9) {
++                fprintf(stderr, "phase9-server-end %" PRId64 " %" PRId64 " %d\n", batch_us, ggml_time_us(), ret);
+             }
+         });
+ 

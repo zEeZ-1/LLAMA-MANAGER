@@ -18,12 +18,18 @@ import type {
   PlacementDevice,
 } from "../types";
 
-function v4ContextStep(parallel: number) {
+const contextLimits = {
+  "llama.cpp": 1048576,
+  myllama_v4: 16640,
+  myllama_v5: 33024,
+};
+
+function myllamaContextStep(parallel: number) {
   return 256 * Math.max(1, Math.min(32, Math.trunc(parallel)));
 }
 
-function minV4Context(parallel: number) {
-  const step = v4ContextStep(parallel);
+function minMyllamaContext(parallel: number) {
+  const step = myllamaContextStep(parallel);
   return Math.ceil(1024 / step) * step;
 }
 
@@ -39,7 +45,8 @@ export function CreateInstance() {
   const selectedBackend = backends.data?.backends.find(
     (item) => item.id === backend,
   );
-  const v4 = backend === "myllama_v4";
+  const myllama = backend !== "llama.cpp";
+  const maxContext = contextLimits[backend];
   const nodeId = "local";
   const [name, setName] = useState("");
   type CommonConfig = Pick<
@@ -68,7 +75,7 @@ export function CreateInstance() {
   const selectedModel = models.data?.models.find((m) => m.id === modelId);
   const placement = config.placement ?? { mode: "local", devices: [] };
   const effectivePlacement =
-    v4 && placement.mode === "local"
+    myllama && placement.mode === "local"
       ? { mode: "rpc" as const, devices: [] }
       : placement;
   const payload = {
@@ -77,9 +84,9 @@ export function CreateInstance() {
     config: {
       ...config,
       placement: effectivePlacement,
-      n_gpu_layers: v4 ? 999 : config.n_gpu_layers,
+      n_gpu_layers: myllama ? 999 : config.n_gpu_layers,
       model_revision: selectedModel?.revision,
-      modality: v4
+      modality: myllama
         ? "text"
         : (config.modality ??
           (selectedModel?.kind === "image_text" ? "image_text" : "text")),
@@ -89,8 +96,8 @@ export function CreateInstance() {
     ...payload,
     config: {
       ...payload.config,
-      context_size: v4
-        ? minV4Context(config.parallel)
+      context_size: myllama
+        ? minMyllamaContext(config.parallel)
         : Math.max(config.parallel * 128, 4096),
     },
   });
@@ -132,7 +139,8 @@ export function CreateInstance() {
   const options = (nodes.data?.nodes || []).flatMap((node) =>
     node.devices.flatMap((device) => {
       if (device.backend !== "cuda") return [];
-      if (node.id === "local")
+      if (node.id === "local") {
+        if (myllama && device.id !== "local:cuda:0") return [];
         return [
           {
             device_id: device.id,
@@ -140,6 +148,7 @@ export function CreateInstance() {
             label: `${node.name} · ${device.name}`,
           },
         ];
+      }
       const occupied = node.rpc_workers?.some(
         (w) => (w.claim || w.client_count) && w.device_ids.includes(device.id),
       );
@@ -165,30 +174,31 @@ export function CreateInstance() {
   }
   const compatibleModel =
     selectedModel?.availability === "available" &&
-    (!v4 || selectedModel.architecture === "qwen35moe");
-  const validPlacement = v4
+    (!myllama || selectedModel.architecture === "qwen35moe");
+  const validPlacement = myllama
     ? effectivePlacement.mode === "rpc" &&
       effectivePlacement.devices.length === 3 &&
       !!effectivePlacement.devices[0].worker_id &&
       !effectivePlacement.devices[1].worker_id &&
+      effectivePlacement.devices[1].device_id === "local:cuda:0" &&
       !!effectivePlacement.devices[2].worker_id &&
       effectivePlacement.devices[0].worker_id !==
         effectivePlacement.devices[2].worker_id
     : effectivePlacement.mode === "local" ||
       (config.n_gpu_layers > 0 &&
         effectivePlacement.devices.some((d) => d.worker_id));
-  const contextStep = v4 ? v4ContextStep(config.parallel) : 1;
-  const minContext = v4 ? minV4Context(config.parallel) : 128;
+  const contextStep = myllama ? myllamaContextStep(config.parallel) : 1;
+  const minContext = myllama ? minMyllamaContext(config.parallel) : 128;
   const validParallel =
     Number.isInteger(config.parallel) &&
     config.parallel >= 1 &&
     config.parallel <= 32;
-  const validContext = v4
+  const validContext = myllama
     ? config.context_size >= 1024 &&
-      config.context_size <= 16640 &&
+      config.context_size <= maxContext &&
       config.context_size % contextStep === 0
     : config.context_size >= config.parallel * 128 &&
-      config.context_size <= 1048576;
+      config.context_size <= maxContext;
   const canRecommend =
     !!selectedBackend?.available &&
     compatibleModel &&
@@ -196,15 +206,9 @@ export function CreateInstance() {
     validParallel;
   const canSubmit = canRecommend && validContext;
   const fields = [
-    [
-      "context_size",
-      "上下文长度",
-      minContext,
-      v4 ? 16640 : 1048576,
-      contextStep,
-    ],
+    ["context_size", "上下文长度", minContext, maxContext, contextStep],
     ["parallel", "并行 slot 数", 1, 32, 1],
-    ...(!v4 ? [["n_gpu_layers", "GPU 层数", 0, 999, 1] as const] : []),
+    ...(!myllama ? [["n_gpu_layers", "GPU 层数", 0, 999, 1] as const] : []),
   ] as const;
   return (
     <div className="inline-create-wrap">
@@ -242,17 +246,18 @@ export function CreateInstance() {
                   onChange={(e) => {
                     const selected = e.target.value as InferenceBackend;
                     setBackend(selected);
-                    if (selected === "myllama_v4") {
+                    if (selected !== "llama.cpp") {
+                      const selectedMaxContext = contextLimits[selected];
                       setConfig((current) => ({
                         ...current,
                         modality: "text",
                         n_gpu_layers: 999,
                         context_size: Math.max(
-                          minV4Context(current.parallel),
+                          minMyllamaContext(current.parallel),
                           Math.floor(
-                            Math.min(16640, current.context_size) /
-                              v4ContextStep(current.parallel),
-                          ) * v4ContextStep(current.parallel),
+                            Math.min(selectedMaxContext, current.context_size) /
+                              myllamaContextStep(current.parallel),
+                          ) * myllamaContextStep(current.parallel),
                         ),
                         placement:
                           current.placement?.mode === "rpc"
@@ -300,13 +305,13 @@ export function CreateInstance() {
             {selectedBackend?.reason && (
               <div className="notice">{selectedBackend.reason}</div>
             )}
-            {v4 && (
+            {myllama && (
               <p className="muted">
                 Qwen3.5 MoE 文本。按远端 RPC、本机 CUDA、远端 RPC
                 的顺序选择设备。
               </p>
             )}
-            {v4 && selectedModel && !compatibleModel && (
+            {myllama && selectedModel && !compatibleModel && (
               <div className="notice">
                 请选择 Qwen3.5 MoE 模型。其他模型可使用 llama.cpp。
               </div>
@@ -338,7 +343,7 @@ export function CreateInstance() {
                     ))}
                   </select>
                 </label>
-                {!v4 && selectedModel.kind === "image_text" && (
+                {!myllama && selectedModel.kind === "image_text" && (
                   <label>
                     输入类型
                     <select
@@ -382,7 +387,7 @@ export function CreateInstance() {
                   })
                 }
               >
-                {!v4 && <option value="local">单机</option>}
+                {!myllama && <option value="local">单机</option>}
                 <option value="rpc">多机 RPC</option>
               </select>
             </label>
@@ -514,7 +519,7 @@ export function CreateInstance() {
                 </label>
               ))}
             </div>
-            {v4 && (
+            {myllama && (
               <p className="muted">
                 总上下文分给各 slot，须为 {contextStep} 的倍数。
                 {!validContext &&

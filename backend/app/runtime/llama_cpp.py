@@ -6,6 +6,8 @@ from .failures import describe_failure
 
 
 class LlamaCppAdapter(RuntimeAdapter):
+    label = "llama.cpp"
+
     def __init__(self, settings, supervisor, client):
         self.settings = settings
         self.supervisor = supervisor
