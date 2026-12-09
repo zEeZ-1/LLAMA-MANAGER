@@ -1,0 +1,70 @@
+--- v5/llama-context.cpp
++++ mini/llama-context.cpp
+@@ -2422,8 +2422,12 @@
+     int64_t window_started = 0;
+     std::map<llama_seq_id,llama_pos> original_end, next_position;
+     std::map<llama_seq_id,std::vector<uint8_t>> recurrent_checkpoint;
++    // This model has only causal attention KV. Its failure path truncates each
++    // sequence to the position recorded at admission.
++    auto * kv_only = model.arch == LLM_ARCH_MINICPM5_MOE
++            ? dynamic_cast<llama_kv_cache *>(memory.get()) : nullptr;
+     bool rolling_eligible=rolling_file && rpc_topology && !getenv("GGML_PIPELINE_SERIAL") &&
+-        model.arch==LLM_ARCH_QWEN35MOE && cparams.n_rs_seq==0 && n_tokens_all>=2;
++        (model.arch==LLM_ARCH_QWEN35MOE || kv_only) && cparams.n_rs_seq==0 && n_tokens_all>=2;
+     // A batch with exactly one output row per sequence is decode-shaped.
+     if (rolling_eligible && !phase9_service_has_prompt && n_outputs_all == n_tokens_all) {
+         std::set<llama_seq_id> output_sequences;
+@@ -2468,10 +2472,10 @@
+                     (tok.seq_ids.empty() || (tok.seq_ids.size() == 1 && tok.seq_ids.count(0)));
+         }) && (n_outputs_all==0 || batch_inp.tokens.back().output);
+     if ((rolling_eligible || ((profile || replay) && legacy_eligible)) && rpc_prefill_window >= 2 &&
+-        model.arch==LLM_ARCH_QWEN35MOE && cparams.n_rs_seq==0 && n_tokens_all>=2) {
++        (model.arch==LLM_ARCH_QWEN35MOE || kv_only) && cparams.n_rs_seq==0 && n_tokens_all>=2) {
+         hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+         planner.feedback = getenv("MYLLAMA_V4_FEEDBACK") != nullptr;
+-        if (rolling_eligible && hybrid) {
++        if (rolling_eligible && (hybrid || kv_only)) {
+             if (const char * h=getenv("MYLLAMA_ROLL_H")) {roll.horizon=std::strtoul(h,nullptr,10);}
+             if (const char * q=getenv("MYLLAMA_ROLL_Q")) {roll.water=std::strtoul(q,nullptr,10);}
+             if (adaptive_water && rpc_prefill_window>=3) {
+@@ -2563,7 +2567,7 @@
+                 }
+             }
+         }
+-        if (rolling_eligible && hybrid) {
++        if (rolling_eligible && (hybrid || kv_only)) {
+             if (replay && !planner.load(nullptr,replay,cparams.n_ctx,cparams.n_batch)) {return -1;}
+             if (replay) {
+                 unsigned p=0;
+@@ -2576,7 +2580,7 @@
+             synchronize();
+             size_t phase9_checkpoint_bytes = 0;
+             for (const auto & entry:original_end) {
+-                if (entry.second<0) {continue;}
++                if (kv_only || entry.second<0) {continue;}
+                 const auto bytes=state_seq_get_size(entry.first,LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                 if (!bytes) {return -2;}
+                 auto & saved=recurrent_checkpoint[entry.first];
+@@ -2627,6 +2631,11 @@
+             }
+             chunks.push_back(std::move(chunk));
+         }
++        if (kv_only) {
++            auto slots=kv_only->prepare(chunks);
++            if (slots.empty()) return std::make_unique<llama_kv_cache_context>(LLAMA_MEMORY_STATUS_FAILED_PREPARE);
++            return std::make_unique<llama_kv_cache_context>(kv_only,std::move(slots),std::move(chunks));
++        }
+         return llama_prepare_hybrid_chunks(*hybrid, std::move(chunks));
+     };
+     while (true) {
+@@ -2751,6 +2760,10 @@
+         stream.reset();
+         synchronize();
+         for (const auto & entry:original_end) {
++            if (kv_only) {
++                kv_only->seq_rm(entry.first,entry.second+1,-1);
++                continue;
++            }
+             hybrid->get_mem_attn()->seq_rm(entry.first,entry.second+1,-1);
+             hybrid->get_mem_recr()->seq_rm(entry.first,-1,-1);
+             auto saved=recurrent_checkpoint.find(entry.first);

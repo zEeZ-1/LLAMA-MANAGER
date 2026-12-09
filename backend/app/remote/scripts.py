@@ -99,6 +99,18 @@ CHECK_OWNER = """set -eu
 printf 'UnitSHA256=%s\\n' "$(sha256sum "$HOME/.config/systemd/user/$3" | awk '{print $1}')"
 printf 'RunnerSHA256=%s\\n' "$(sha256sum "$HOME/$1/run.sh" | awk '{print $1}')"
 """
+CLEAR_SYSTEM_CACHE = r"""set -eu
+# LIM_OP clear_system_cache
+available_bytes() {
+  awk '/^MemAvailable:/ {printf "%.0f", $2*1024; found=1; exit} END {if (!found) exit 1}' /proc/meminfo
+}
+before=$(available_bytes)
+/usr/bin/sync
+/usr/bin/sudo -n /usr/sbin/sysctl -q -w vm.drop_caches=3
+after=$(available_bytes)
+printf 'available_before_bytes\t%s\navailable_after_bytes\t%s\n' "$before" "$after"
+"""
+
 CLEAN_CACHE = """set -eu
 # LIM_OP clean_cache
 base="$HOME/$1"; owner=$2

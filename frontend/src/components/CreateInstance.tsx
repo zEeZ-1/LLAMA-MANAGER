@@ -18,6 +18,8 @@ import type {
   PlacementDevice,
 } from "../types";
 
+const minicpmArch = "minicpm5_moe";
+
 const contextLimits = {
   "llama.cpp": 1048576,
   myllama_v4: 16640,
@@ -36,19 +38,29 @@ function minMyllamaContext(parallel: number) {
 export function CreateInstance() {
   const { createModel, closeCreate } = useUI();
   const models = useModels(false),
-    nodes = useNodes(false);
+    nodes = useNodes();
   const client = useQueryClient();
   const [modelId, setModelId] = useState(createModel || "");
   const backends = useBackends();
   const [backendChoice, setBackend] = useState<InferenceBackend>();
-  const backend = backendChoice ?? backends.data?.default ?? "llama.cpp";
+  const selectedModel = models.data?.models.find((m) => m.id === modelId);
+  const minicpmModel = selectedModel?.architecture === minicpmArch;
+  const backend =
+    backendChoice ??
+    (minicpmModel ? "myllama_v5" : (backends.data?.default ?? "llama.cpp"));
   const selectedBackend = backends.data?.backends.find(
     (item) => item.id === backend,
   );
   const myllama = backend !== "llama.cpp";
-  const maxContext = contextLimits[backend];
+  const minicpm = minicpmModel && backend === "myllama_v5";
+  const threeRankBackend = myllama && !minicpm;
+  const minicpmSupport = minicpm
+    ? selectedBackend?.model_support?.[minicpmArch]
+    : undefined;
+  const maxContext = minicpmSupport?.max_context ?? contextLimits[backend];
   const nodeId = "local";
   const [name, setName] = useState("");
+  const [nodeCount, setNodeCount] = useState(0);
   type CommonConfig = Pick<
     InstanceConfig,
     | "context_size"
@@ -62,29 +74,89 @@ export function CreateInstance() {
     context_size: 4096,
     parallel: 1,
     n_gpu_layers: 0,
-    placement: { mode: "local", devices: [] },
   });
   function chooseModel(id: string) {
     setModelId(id);
+    if (
+      models.data?.models.find((model) => model.id === id)?.architecture ===
+      minicpmArch
+    ) {
+      setBackend("myllama_v5");
+    }
     setConfig((current) => ({
       ...current,
       variant_id: undefined,
       modality: undefined,
     }));
   }
-  const selectedModel = models.data?.models.find((m) => m.id === modelId);
-  const placement = config.placement ?? { mode: "local", devices: [] };
+  const placement = config.placement ?? {
+    mode: myllama ? ("rpc" as const) : ("local" as const),
+    devices: [],
+  };
+  const options = (nodes.data?.nodes || []).flatMap((node) =>
+    node.devices.flatMap((device) => {
+      if (device.backend !== "cuda") return [];
+      if (node.id === "local") {
+        if (threeRankBackend && device.id !== "local:cuda:0") return [];
+        return [
+          {
+            node_id: node.id,
+            device_id: device.id,
+            worker_id: null as string | null,
+            label: `${node.name} · ${device.name}`,
+          },
+        ];
+      }
+      const occupied = node.rpc_workers?.some(
+        (w) => (w.claim || w.client_count) && w.device_ids.includes(device.id),
+      );
+      return occupied
+        ? []
+        : (node.rpc_workers || [])
+            .filter(
+              (w) =>
+                w.management_mode === "managed" &&
+                w.state === "ready" &&
+                !w.claim &&
+                w.device_ids.includes(device.id),
+            )
+            .map((worker) => ({
+              node_id: node.id,
+              device_id: device.id,
+              worker_id: worker.id,
+              label: `${node.name} · RPC ${worker.endpoint.port} · ${device.name}`,
+            }));
+    }),
+  );
   const effectivePlacement =
-    myllama && placement.mode === "local"
+    threeRankBackend && placement.mode === "local"
       ? { mode: "rpc" as const, devices: [] }
       : placement;
+  const canSelectNodeCount = minicpm && effectivePlacement.mode === "rpc";
+  const selectedOptions = effectivePlacement.devices.map((device) =>
+    options.find(
+      (option) =>
+        option.device_id === device.device_id &&
+        option.worker_id === device.worker_id,
+    ),
+  );
+  const selectedNodes = new Set(
+    selectedOptions.flatMap((option) => (option ? [option.node_id] : [])),
+  );
+  const availableNodeCount = new Set(options.map((option) => option.node_id))
+    .size;
+  const matchesNodeCount =
+    !canSelectNodeCount || !nodeCount || selectedNodes.size === nodeCount;
   const payload = {
     model_id: modelId,
     backend,
     config: {
       ...config,
       placement: effectivePlacement,
-      n_gpu_layers: myllama ? 999 : config.n_gpu_layers,
+      n_gpu_layers:
+        myllama && effectivePlacement.mode === "rpc"
+          ? 999
+          : config.n_gpu_layers,
       model_revision: selectedModel?.revision,
       modality: myllama
         ? "text"
@@ -136,46 +208,15 @@ export function CreateInstance() {
       closeCreate();
     },
   });
-  const options = (nodes.data?.nodes || []).flatMap((node) =>
-    node.devices.flatMap((device) => {
-      if (device.backend !== "cuda") return [];
-      if (node.id === "local") {
-        if (myllama && device.id !== "local:cuda:0") return [];
-        return [
-          {
-            device_id: device.id,
-            worker_id: null as string | null,
-            label: `${node.name} · ${device.name}`,
-          },
-        ];
-      }
-      const occupied = node.rpc_workers?.some(
-        (w) => (w.claim || w.client_count) && w.device_ids.includes(device.id),
-      );
-      return occupied
-        ? []
-        : (node.rpc_workers || [])
-            .filter(
-              (w) =>
-                w.management_mode === "managed" &&
-                w.state === "ready" &&
-                !w.claim &&
-                w.device_ids.includes(device.id),
-            )
-            .map((worker) => ({
-              device_id: device.id,
-              worker_id: worker.id,
-              label: `${node.name} · RPC ${worker.endpoint.port} · ${device.name}`,
-            }));
-    }),
-  );
   function setPlacement(devices: PlacementDevice[]) {
     setConfig({ ...config, placement: { mode: "rpc", devices } });
   }
   const compatibleModel =
     selectedModel?.availability === "available" &&
-    (!myllama || selectedModel.architecture === "qwen35moe");
-  const validPlacement = myllama
+    (!myllama ||
+      selectedModel.architecture === "qwen35moe" ||
+      (!!minicpmSupport && !minicpmSupport.reason));
+  const validPlacement = threeRankBackend
     ? effectivePlacement.mode === "rpc" &&
       effectivePlacement.devices.length === 3 &&
       !!effectivePlacement.devices[0].worker_id &&
@@ -185,30 +226,32 @@ export function CreateInstance() {
       effectivePlacement.devices[0].worker_id !==
         effectivePlacement.devices[2].worker_id
     : effectivePlacement.mode === "local" ||
-      (config.n_gpu_layers > 0 &&
+      (payload.config.n_gpu_layers > 0 &&
         effectivePlacement.devices.some((d) => d.worker_id));
-  const contextStep = myllama ? myllamaContextStep(config.parallel) : 1;
-  const minContext = myllama ? minMyllamaContext(config.parallel) : 128;
+  const { context_size: contextSize, parallel } = payload.config;
+  const contextStep = myllama ? myllamaContextStep(parallel) : 1;
+  const minContext = myllama ? minMyllamaContext(parallel) : 128;
   const validParallel =
-    Number.isInteger(config.parallel) &&
-    config.parallel >= 1 &&
-    config.parallel <= 32;
+    Number.isInteger(parallel) && parallel >= 1 && parallel <= 32;
   const validContext = myllama
-    ? config.context_size >= 1024 &&
-      config.context_size <= maxContext &&
-      config.context_size % contextStep === 0
-    : config.context_size >= config.parallel * 128 &&
-      config.context_size <= maxContext;
+    ? contextSize >= 1024 &&
+      contextSize <= maxContext &&
+      contextSize % contextStep === 0
+    : contextSize >= parallel * 128 && contextSize <= maxContext;
   const canRecommend =
     !!selectedBackend?.available &&
     compatibleModel &&
     validPlacement &&
+    selectedOptions.every(Boolean) &&
+    matchesNodeCount &&
     validParallel;
   const canSubmit = canRecommend && validContext;
   const fields = [
     ["context_size", "上下文长度", minContext, maxContext, contextStep],
     ["parallel", "并行 slot 数", 1, 32, 1],
-    ...(!myllama ? [["n_gpu_layers", "GPU 层数", 0, 999, 1] as const] : []),
+    ...(!myllama || (minicpm && effectivePlacement.mode === "local")
+      ? [["n_gpu_layers", "GPU 层数", 0, 999, 1] as const]
+      : []),
   ] as const;
   return (
     <div className="inline-create-wrap">
@@ -247,7 +290,13 @@ export function CreateInstance() {
                     const selected = e.target.value as InferenceBackend;
                     setBackend(selected);
                     if (selected !== "llama.cpp") {
-                      const selectedMaxContext = contextLimits[selected];
+                      const selectedMaxContext =
+                        selected === "myllama_v5" && minicpmModel
+                          ? (backends.data?.backends.find(
+                              (item) => item.id === selected,
+                            )?.model_support?.[minicpmArch]?.max_context ??
+                            contextLimits[selected])
+                          : contextLimits[selected];
                       setConfig((current) => ({
                         ...current,
                         modality: "text",
@@ -305,15 +354,24 @@ export function CreateInstance() {
             {selectedBackend?.reason && (
               <div className="notice">{selectedBackend.reason}</div>
             )}
-            {myllama && (
+            {myllama && !minicpm && (
               <p className="muted">
-                Qwen3.5 MoE 文本。按远端 RPC、本机 CUDA、远端 RPC
-                的顺序选择设备。
+                按远端 RPC、本机 CUDA、远端 RPC 的顺序选择设备。
               </p>
             )}
-            {myllama && selectedModel && !compatibleModel && (
+            {minicpmSupport?.reason && (
+              <div className="notice" role="alert">
+                {minicpmSupport.reason}
+              </div>
+            )}
+            {minicpm && !minicpmSupport && selectedBackend && (
+              <div className="notice">当前管理后端未提供 MiniCPM5 支持。</div>
+            )}
+            {myllama && !minicpm && selectedModel && !compatibleModel && (
               <div className="notice">
-                请选择 Qwen3.5 MoE 模型。其他模型可使用 llama.cpp。
+                {minicpmModel
+                  ? "请选择 myllama v5 运行已标定的 MiniCPM5。"
+                  : "请选择 Qwen3.5 MoE 模型，或切换推理后端。"}
               </div>
             )}
             {selectedModel && (
@@ -387,12 +445,47 @@ export function CreateInstance() {
                   })
                 }
               >
-                {!myllama && <option value="local">单机</option>}
-                <option value="rpc">多机 RPC</option>
+                {!threeRankBackend && (
+                  <option value="local">
+                    {minicpm ? "本机单节点" : "单机"}
+                  </option>
+                )}
+                <option value="rpc">{minicpm ? "RPC 分片" : "多机 RPC"}</option>
               </select>
             </label>
             {effectivePlacement.mode === "rpc" && (
               <div className="placement-panel">
+                {canSelectNodeCount && (
+                  <label>
+                    计算节点数
+                    <select
+                      aria-label="计算节点数"
+                      value={nodeCount}
+                      onChange={(e) => setNodeCount(Number(e.target.value))}
+                    >
+                      <option value={0}>按勾选节点计算</option>
+                      {Array.from(
+                        { length: Math.max(availableNodeCount, nodeCount) },
+                        (_, index) => index + 1,
+                      ).map((count) => (
+                        <option
+                          key={count}
+                          value={count}
+                          disabled={count > availableNodeCount}
+                        >
+                          {count} 台
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {canSelectNodeCount && (
+                  <p className="muted" role="status">
+                    已选 {selectedNodes.size}
+                    {nodeCount ? ` / ${nodeCount}` : ""} 台计算节点
+                    {!matchesNodeCount && "，请调整勾选。"}
+                  </p>
+                )}
                 <p className="muted">
                   选择空闲的已验证 worker；设备按选中顺序分配，权重为相对比例。
                 </p>
@@ -411,6 +504,12 @@ export function CreateInstance() {
                         <input
                           type="checkbox"
                           checked={!!selected}
+                          disabled={
+                            canSelectNodeCount &&
+                            nodeCount > 0 &&
+                            !selectedNodes.has(option.node_id) &&
+                            selectedNodes.size >= nodeCount
+                          }
                           onChange={(e) =>
                             setPlacement(
                               e.target.checked
@@ -444,13 +543,7 @@ export function CreateInstance() {
                   <div className="placement-option" key={item.device_id}>
                     <span>
                       {index + 1}.{" "}
-                      {
-                        options.find(
-                          (o) =>
-                            o.device_id === item.device_id &&
-                            o.worker_id === item.worker_id,
-                        )?.label
-                      }
+                      {selectedOptions[index]?.label ?? item.device_id}
                     </span>
                     <input
                       aria-label={`设备 ${index + 1} 分配权重`}
@@ -470,6 +563,21 @@ export function CreateInstance() {
                         )
                       }
                     />
+                    {!selectedOptions[index] && (
+                      <button
+                        type="button"
+                        className="small"
+                        onClick={() =>
+                          setPlacement(
+                            effectivePlacement.devices.filter(
+                              (device) => device.device_id !== item.device_id,
+                            ),
+                          )
+                        }
+                      >
+                        移除不可用设备
+                      </button>
+                    )}
                     {index > 0 && (
                       <button
                         type="button"
@@ -522,6 +630,9 @@ export function CreateInstance() {
             {myllama && (
               <p className="muted">
                 总上下文分给各 slot，须为 {contextStep} 的倍数。
+                {validContext &&
+                  validParallel &&
+                  ` 每个 slot ${(contextSize / parallel).toLocaleString()} tokens。`}
                 {!validContext &&
                   validParallel &&
                   " 请调整总上下文或 slot 数。"}

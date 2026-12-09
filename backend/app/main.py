@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from starlette.responses import JSONResponse, FileResponse
+from starlette.responses import JSONResponse, FileResponse, StreamingResponse
 from typing import Literal
 from .api.remote import install_routes
 from .repositories.manager import ManagerStore
@@ -24,7 +24,7 @@ from .repositories.instances import InstanceRepository
 from .process.supervisor import ProcessSupervisor
 from .runtime.llama_cpp import LlamaCppAdapter
 from .runtime.myllama_v4 import MyLlamaV4Adapter
-from .runtime.myllama_v5 import MyLlamaV5Adapter
+from .runtime.myllama_v5 import MINICPM_ARCH, MyLlamaV5Adapter
 from .services.instance_advice import recommend
 from .schemas.instance import ChatRequest, CreateInstance, RecommendInstance
 from .services.model_catalog import ModelCatalog
@@ -212,6 +212,12 @@ def create_app(settings: Settings | None = None):
     async def node(node_id: str):
         return await node_detail(node_id)
 
+    @app.post("/api/v1/nodes/{node_id}/cache/clear")
+    async def clear_system_cache(node_id: str):
+        if node_id == "local":
+            return await app.state.providers["local"].clear_system_cache()
+        return await app.state.remote.clear_system_cache(node_id)
+
     install_routes(app)
 
     @app.get("/api/v1/models")
@@ -240,9 +246,15 @@ def create_app(settings: Settings | None = None):
         options = []
         for key, adapter in app.state.manager.adapters.items():
             reason = adapter.availability()
-            options.append(
-                {"id": key, "label": adapter.label, "available": reason is None, "reason": reason}
-            )
+            option = {
+                "id": key,
+                "label": adapter.label,
+                "available": reason is None,
+                "reason": reason,
+            }
+            if isinstance(adapter, MyLlamaV5Adapter):
+                option["model_support"] = adapter.model_support()
+            options.append(option)
         return {"backends": options, "default": cfg.runtime.default_backend}
 
     @app.post("/api/v1/instances/recommend")
@@ -262,7 +274,10 @@ def create_app(settings: Settings | None = None):
                         node_id = worker["node_id"]
                         if node_id not in nodes:
                             nodes[node_id] = await node_detail(node_id)
-            if isinstance(adapter, MyLlamaV4Adapter) and len(nodes) != 3:
+            flexible_minicpm = (
+                isinstance(adapter, MyLlamaV5Adapter) and model["architecture"] == MINICPM_ARCH
+            )
+            if isinstance(adapter, MyLlamaV4Adapter) and not flexible_minicpm and len(nodes) != 3:
                 raise ValueError(f"{adapter.label} 需要两台不同的远端 RPC 节点")
             return recommend(body.backend, config, model, nodes)
         except (ValueError, OSError) as exc:
@@ -281,6 +296,21 @@ def create_app(settings: Settings | None = None):
     @app.post("/api/v1/instances", status_code=202)
     async def create_instance(body: CreateInstance):
         return app.state.manager.public(await app.state.manager.create(body))
+
+    @app.get("/api/v1/instances/performance/stream")
+    async def instance_performance():
+        manager = app.state.manager
+        return StreamingResponse(
+            manager.performance.stream(manager.instances),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/api/v1/instances/{instance_id}/performance/history")
+    async def instance_performance_history(instance_id: str):
+        manager = app.state.manager
+        manager.get(instance_id)
+        return {"points": manager.performance.history(instance_id)}
 
     @app.get("/api/v1/instances/{instance_id}")
     async def instance(instance_id: str):

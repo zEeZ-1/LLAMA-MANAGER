@@ -28,3 +28,11 @@ AscNet 界面版本为 v4，API 和前端包版本为 0.4.0。后端版本 `myll
 在创建表单中选择 myllama v5 后，选用 Qwen3.5 MoE 文本模型。设备仍按首端 RPC、本机 CUDA0、末端 RPC 排列。现有 slot、上下文和分片权重表单同样适用。总上下文范围是 1024 至 33024，须按 `256 × slot 数` 对齐。推荐接口按 v5 的容量上限估算，所选模型和节点仍决定实际可用容量。
 
 适配器优先加载三份冻结主控库，包括 v5 的 `libllama-server-impl.so`，并使用运行包的 H16-Min 调度、P6 / Q2 / W8、成本模型及 Tile C 配置。纯解码和混合批次的路由由 v5 自身决定。实例 profile 随上下文调整，逻辑 batch 上限为 32768，ubatch 按发布包固定为 1024。远端仍按 AscNet 的已有流程管理，启用 v5 的有界掩码优化需要 worker 声明相应 RPC 能力。
+
+### MiniCPM5-15B-A2.5B
+
+AscNet 将 `minicpm5_moe` 识别为文本模型。将 GGUF 放入独立模型目录，并将 `runtime.myllama_v5_minicpm_root` 指向包含 `build/` 主控库的 MiniCPM5 v5 构建目录。
+
+创建实例时可以选择单机或多机 RPC，填写总上下文、并行 slot 数、设备顺序和分片权重，并根据当前节点内存推荐参数。总上下文按 `256 × slot 数` 对齐。KV 缓存沿用 Q8_0，逻辑 batch 随上下文增大，最高为 131,072。128K 批量输入实验使用了 231,424 总上下文和 8 个 slot，每 slot 的 KV 容量为 28,928 token。
+
+在远端 RPC、本机 CUDA0、远端 RPC 的三设备布局中，AscNet 根据所填参数和 `service.profile` 生成实例的滚动 profile。模型及布局匹配时可复用 `results/selected.cost` 和标定指纹，其他三设备配置使用固定分块的滚动执行。其他布局由 v5 原生路径执行。成本模型用于预测和调度，创建实例只要求相应的运行库及所选节点可用。

@@ -43,6 +43,10 @@ export const useBackends = () =>
           label: string;
           available: boolean;
           reason: string | null;
+          model_support?: Record<
+            string,
+            { reason: string | null; max_context: number }
+          >;
         }[];
         default: InferenceBackend;
       }>("/backends"),

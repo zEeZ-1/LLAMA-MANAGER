@@ -1,6 +1,6 @@
 # myllama 自主优化推理后端
 
-存放基于 llama.cpp 自主修改、调优的推理后端版本，并通过本仓库的 GitHub Releases 分发运行包。后端版本 `myllama_v1` / `myllama_v2` / `myllama_v3` / `myllama_v4` / `myllama_v5` 与 AscNet 应用版本独立。
+存放基于 llama.cpp 自主修改、调优的推理后端版本，并通过本仓库的 GitHub Releases 分发运行包。后端版本 `myllama_v1` / `myllama_v2` / `myllama_v3` / `myllama_v4` / `myllama_v5` 与 AscInferNet 应用版本独立。
 
 从 `/home/nvidia/llama-deploy/releases` 导入既有发布版本。发布目录内的源码、脚本、说明、测速记录和校验清单保持原样。v2 至 v5 的现有运行包及其 SHA256 原样保留；v1 补充不含权重的运行包。
 
@@ -13,8 +13,9 @@
 | [myllama_v3](releases/myllama_v3/README.md) | Qwen3.5-35B-A3B-IQ3_M，默认关闭 MTP、五块流水预填充，可选内置 MTP；引擎补丁与定制 CUDA 算子 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v3) |
 | [myllama_v4](releases/myllama_v4/README.md) | 冻结主控库、统一整窗 / 滚动 prefill 执行器、Ready Queue 与图槽回收；兼容 v3 worker | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v4) |
 | [myllama_v5](releases/myllama_v5/README.md) | H16-Min 预填充、按请求阶段选择执行路径、有界 RPC 掩码与 Tile C | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5) |
+| [myllama v5 MiniCPM5](releases/myllama_v5_minicpm5/README.md) | MiniCPM5 主控扩展，支持 GGUF 加载与因果 KV 滚动执行，依赖 myllama v5 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5_minicpm5) |
 
-当前五个版本的底座提交均为 `9214bdb554544c35e4a9e2c2e8b75d8cfee330ab`；准确的完整提交、配置及历史测试数据见各版本 `manifest.json`。运行平台为 **Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2**（v1、v2 另标注 L4T R39.2.1），不作为其他 CPU / CUDA / JetPack 平台的通用发布包。
+基础运行包的底座提交均为 `9214bdb554544c35e4a9e2c2e8b75d8cfee330ab`；准确的完整提交、配置及历史测试数据见各版本 `manifest.json`。运行平台为 **Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2**（v1、v2 另标注 L4T R39.2.1），不作为其他 CPU / CUDA / JetPack 平台的通用发布包。
 
 v4 的模块、执行流程和配置含义见 [v4 简要架构说明](V4_ARCHITECTURE.md)。
 
@@ -35,6 +36,7 @@ myllama/
     ├── myllama_v3/
     ├── myllama_v4/
     ├── myllama_v5/
+    ├── myllama_v5_minicpm5/
     ├── myllama_v1-runtime.tar.gz          # 本机 / Release 附件，Git 忽略
     ├── myllama_v1-runtime.tar.gz.sha256
     ├── myllama_v2-runtime.tar.gz          # 本机 / Release 附件，Git 忽略
@@ -63,9 +65,11 @@ tar -xzf myllama/releases/myllama_v5-runtime.tar.gz -C myllama/releases
 (cd myllama/releases/myllama_v5 && sha256sum -c SHA256SUMS)
 ```
 
+MiniCPM5 使用 v5 基础包和 [MiniCPM5 扩展包](releases/myllama_v5_minicpm5/README.md)。
+
 v1 至 v4 将版本名替换为相应版本。尚未提供权重时，可运行 `sha256sum -c --ignore-missing SHA256SUMS` 验证已有运行时文件；补齐模型后再执行完整校验。
 
-v3 至 v5 用 `MYLLAMA_MODEL` 指定 GGUF 的完整路径。v5 默认使用 H16-Min 调度，AscNet 适配方式见 [开发说明](../docs/development_v4.md#myllama-v5-适配)。v4 默认使用统一滚动执行器，`--mode window` 切换整窗模式；profile 与 H / Q / P 的含义见 [架构说明](V4_ARCHITECTURE.md)。v3 的 MTP、默认流水及端口说明见版本 README。v2 可用 `MYLLAMA_MODEL_DIR` 指定已有模型目录，或把匹配权重放到包内 `models/`。v1 通过包内 `models/` 读取权重。启动、RPC 地址、端口和实验开关遵循各版本原说明；首次部署应显式设置适合目标环境的 RPC 地址。历史构建脚本保留原源码路径和依赖要求，并不等同于开箱即用的全量上游源码树。
+v3 至 v5 用 `MYLLAMA_MODEL` 指定 GGUF 的完整路径。v5 默认使用 H16-Min 调度，AscInferNet 适配方式见 [开发说明](../docs/development_v4.md#myllama-v5-适配)。v4 默认使用统一滚动执行器，`--mode window` 切换整窗模式；profile 与 H / Q / P 的含义见 [架构说明](V4_ARCHITECTURE.md)。v3 的 MTP、默认流水及端口说明见版本 README。v2 可用 `MYLLAMA_MODEL_DIR` 指定已有模型目录，或把匹配权重放到包内 `models/`。v1 通过包内 `models/` 读取权重。启动、RPC 地址、端口和实验开关遵循各版本原说明；首次部署应显式设置适合目标环境的 RPC 地址。历史构建脚本保留原源码路径和依赖要求，并不等同于开箱即用的全量上游源码树。
 
 ## 后续发布
 
@@ -86,4 +90,4 @@ gh release create myllama_v6 --repo zEeZ-1/LLAMA-MANAGER \
   myllama/releases/myllama_v6-runtime.tar.gz.sha256
 ```
 
-此目录用于后端版本存储与发布。AscNet 的运行时选择仍通过现有配置完成，导入不会更改当前服务配置或启动模型。
+此目录用于后端版本存储与发布。AscInferNet 的运行时选择仍通过现有配置完成，导入不会更改当前服务配置或启动模型。

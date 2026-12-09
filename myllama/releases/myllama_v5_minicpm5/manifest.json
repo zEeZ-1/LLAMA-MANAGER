@@ -1,0 +1,29 @@
+{
+  "release": "myllama_v5_minicpm5",
+  "date": "2026-12-09",
+  "base_release": "myllama_v5",
+  "llama_cpp_commit": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
+  "platform": {
+    "arch": "aarch64",
+    "sm": 87,
+    "cuda": "13.2",
+    "description": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2"
+  },
+  "architectures": [
+    "minicpm5_moe"
+  ],
+  "rpc_worker_release": "myllama_v5",
+  "runtime": {
+    "controller_libraries": [
+      "build/libllama.so.1",
+      "build/libggml-base.so.1",
+      "build/libllama-server-impl.so"
+    ],
+    "rolling_profile": "service.profile",
+    "includes_model_weights": false
+  },
+  "source": {
+    "upstream_model_support": "https://github.com/ggml-org/llama.cpp/pull/32644",
+    "porting_patch": "source/rolling-kv.patch"
+  }
+}

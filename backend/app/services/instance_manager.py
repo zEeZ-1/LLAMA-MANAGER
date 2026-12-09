@@ -4,6 +4,7 @@ import uuid
 from datetime import datetime, timezone
 from fastapi import HTTPException
 from ..process.port_allocator import PortAllocator
+from .instance_performance import InstancePerformance
 
 log = logging.getLogger(__name__)
 ACTIVE = {"created", "starting", "ready", "stopping"}
@@ -25,6 +26,7 @@ class InstanceManager:
         self.tasks = {}
         self.start_tasks = {}
         self.ports = PortAllocator(settings.instances)
+        self.performance = InstancePerformance()
 
     def get(self, instance_id):
         if instance_id not in self.instances:
@@ -82,6 +84,7 @@ class InstanceManager:
         if status in {"failed", "stopped"}:
             record["stopped_at"] = utcnow()
         await self.repository.save(record)
+        self.performance.notify()
 
     async def create(self, request):
         async with self.create_lock:
@@ -195,7 +198,13 @@ class InstanceManager:
                 # Revalidate the model immediately before launch, after remote preparations.
                 model = self.catalog.get_model(record["model_id"], config)
                 record["runtime"]["assets"] = {
-                    k: model.get(k) for k in ("variant_id", "revision", "projector_id")
+                    **{
+                        k: model.get(k)
+                        for k in ("variant_id", "revision", "projector_id")
+                    },
+                    "architecture": model.get("architecture"),
+                    "relative_path": model.get("relative_path"),
+                    "size_bytes": model.get("size_bytes"),
                 }
                 identity = await adapter.start(record, model)
                 record["runtime"].update(identity)
@@ -233,6 +242,7 @@ class InstanceManager:
             if record["runtime"].get("placement")
             else self.settings.instances.startup_timeout_seconds
         )
+        performance = asyncio.create_task(self.performance.watch(record, adapter))
         try:
             while record["status"] in {"starting", "ready"}:
                 async with self.locks[record["id"]]:
@@ -304,6 +314,9 @@ class InstanceManager:
             await self._transition(record, "failed", detail["message"], detail)
             if self.resources:
                 await self.resources.release(record["id"])
+        finally:
+            performance.cancel()
+            await asyncio.gather(performance, return_exceptions=True)
 
     async def _failure_details(self, record, adapter, exc, code, exit_code=None):
         detail = getattr(exc, "detail", None)
@@ -329,6 +342,7 @@ class InstanceManager:
             try:
                 await self.adapters[record["runtime_type"]].stop(record)
                 await self._transition(record, "stopped")
+                self.performance.discard(instance_id)
                 if self.resources:
                     await self.resources.release(instance_id)
             except Exception as exc:
@@ -354,12 +368,12 @@ class InstanceManager:
                 except Exception:
                     log.exception("Failed to stop an owned instance during shutdown")
 
-    @staticmethod
-    def public(record):
+    def public(self, record):
         result = {k: v for k, v in record.items() if k != "runtime"}
         result["runtime"] = {
             k: v
             for k, v in record["runtime"].items()
             if k not in {"argv", "process_created_at", "endpoint"}
         }
+        result["performance"] = self.performance.public(record)
         return result

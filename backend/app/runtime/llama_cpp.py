@@ -37,6 +37,7 @@ class LlamaCppAdapter(RuntimeAdapter):
             str(instance["runtime"]["internal_port"]),
             "--alias",
             instance["id"],
+            "--metrics",
         ]
         if cfg.get("modality") == "image_text":
             if not model.get("projector_path"):

@@ -4,7 +4,7 @@ import math
 from pathlib import Path
 
 from ..runtime.myllama_v4 import MAX_CONTEXT, MIN_CONTEXT
-from ..runtime.myllama_v5 import V5_MAX_CONTEXT
+from ..runtime.myllama_v5 import MINICPM_ARCH, MINICPM_MAX_CONTEXT, V5_MAX_CONTEXT
 
 MIB = 1024**2
 
@@ -37,6 +37,8 @@ def cache_bytes_per_token(metadata, cache_k, cache_v):
 def recommend(backend, config, model, nodes):
     memory = {}
     max_context = {"myllama_v4": MAX_CONTEXT, "myllama_v5": V5_MAX_CONTEXT}.get(backend)
+    if backend == "myllama_v5" and model["architecture"] == MINICPM_ARCH:
+        max_context = MINICPM_MAX_CONTEXT
     context_limit = max_context or 8192
 
     def budget(node, device=None):

@@ -1,19 +1,9 @@
 import { ArrowUpRight, Cpu, Network, Plus, Server } from "lucide-react";
+import { NodeLoad } from "./NodeLoad";
 import { BrandMark } from "./BrandMark";
 import { bytes } from "../services/api";
 import type { Node } from "../types";
 
-export function MemoryBar({ node }: { node: Node }) {
-  const value = node.memory_info.usage_percent;
-  return (
-    <div
-      className={`memory-bar ${node.telemetry_stale ? "stale" : ""}`}
-      aria-label={`${node.name} 内存使用率 ${value == null ? "未提供" : `${value.toFixed(1)}%`}`}
-    >
-      <i style={{ width: `${Math.min(100, Math.max(0, value ?? 0))}%` }} />
-    </div>
-  );
-}
 export function NetworkCanvas({
   nodes,
   onSelect,
@@ -63,21 +53,7 @@ export function NetworkCanvas({
           {node.devices[0]?.name || node.architecture}
           {node.devices[0]?.memory_kind === "shared" ? " · 共享内存" : ""}
         </p>
-        <div className="network-node-memory">
-          <span>系统内存</span>
-          <strong>{bytes(node.memory_info.total)}</strong>
-        </div>
-        <MemoryBar node={node} />
-        <div className="network-node-available">
-          <span>可用 {bytes(node.memory_info.available)}</span>
-          <span>
-            {node.telemetry_stale
-              ? "数据已过期"
-              : node.memory_info.usage_percent == null
-                ? "使用率未提供"
-                : `${node.memory_info.usage_percent.toFixed(0)}% 已使用`}
-          </span>
-        </div>
+        <NodeLoad node={node} compact />
         <div className="network-node-bottom">
           <span>
             {control

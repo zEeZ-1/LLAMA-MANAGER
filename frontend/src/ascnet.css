@@ -156,24 +156,6 @@ h2 {
   letter-spacing: 0.04em;
   line-height: 1.8;
 }
-.memory-bar {
-  height: 4px;
-  border-radius: 1px;
-  background: var(--surface-hover);
-  width: 100%;
-  overflow: hidden;
-  margin: 11px 0 8px;
-}
-.memory-bar > i {
-  display: block;
-  height: 100%;
-  background: var(--surface-hover);
-  border-radius: 1px;
-  transition: width 0.3s;
-}
-.memory-bar.stale > i {
-  background: var(--surface-hover);
-}
 .library-toolbar {
   display: flex;
   align-items: center;

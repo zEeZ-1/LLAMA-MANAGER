@@ -1,6 +1,7 @@
 """Shared local/SSH telemetry formatting; no GPU runtime is imported."""
 
 import hashlib
+import math
 import copy
 import time
 from datetime import datetime, timezone
@@ -36,7 +37,8 @@ def parse_inventory(text):
 
 def number(value, scale=1):
     try:
-        return float(value) * scale
+        result = float(value) * scale
+        return result if math.isfinite(result) else None
     except (ValueError, TypeError):
         return None
 
@@ -69,10 +71,10 @@ def snapshot(raw, node_id, previous=None):
     cpu_usage = None
     if previous and cpu_total is not None and cpu_idle is not None:
         delta = cpu_total - previous.get("_cpu_total", cpu_total)
-        if delta > 0:
-            cpu_usage = round(
-                100 * (1 - (cpu_idle - previous.get("_cpu_idle", cpu_idle)) / delta), 1
-            )
+        idle_delta = cpu_idle - previous.get("_cpu_idle", cpu_idle)
+        if previous.get("_cpu_total") and delta > 0 and 0 <= idle_delta <= delta:
+            cpu_usage = round(100 * (1 - idle_delta / delta), 1)
+    gpu_load = number(raw.get("gpu_usage"))
     hardware = raw.get("hardware_model") or ""
     jetson = any(
         word in hardware.lower() for word in ("jetson", "orin", "tegra")
@@ -90,8 +92,10 @@ def snapshot(raw, node_id, previous=None):
         )
         memtotal, memfree = number(mt, 1024**2), number(mf, 1024**2)
         utilization = number(util)
-        if utilization is None:
-            utilization = number(raw.get("gpu_usage"))
+        source = "nvidia-smi"
+        if utilization is None and shared:
+            utilization = gpu_load
+            source = "sysfs"
         driver = "nvgpu" if "nvgpu" in name.lower() else raw.get("gpu_driver") or None
         friendly = (
             "NVIDIA Orin · 集成 GPU"
@@ -129,9 +133,7 @@ def snapshot(raw, node_id, previous=None):
                     "utilization": metric(
                         utilization,
                         "percent",
-                        "sysfs"
-                        if number(raw.get("gpu_usage")) is not None
-                        else "nvidia-smi",
+                        source,
                     ),
                 },
             )
@@ -151,12 +153,8 @@ def snapshot(raw, node_id, previous=None):
                 memory_kind="shared",
                 memory_total=None,
                 memory_free=None,
-                properties={"utilization_percent": number(raw.get("gpu_usage"))},
-                metrics={
-                    "utilization": metric(
-                        number(raw.get("gpu_usage")), "percent", "sysfs"
-                    )
-                },
+                properties={"utilization_percent": gpu_load},
+                metrics={"utilization": metric(gpu_load, "percent", "sysfs")},
             )
         )
     used = total - available if total is not None and available is not None else None
@@ -179,6 +177,7 @@ def snapshot(raw, node_id, previous=None):
             "name": cpu_name,
             "logical_count": integer("cpu_count"),
             "usage_percent": cpu_usage,
+            "load_average_1m": number(raw.get("load_average_1m")),
         },
         memory_info={
             "total": total,

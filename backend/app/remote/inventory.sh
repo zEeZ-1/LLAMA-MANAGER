@@ -18,6 +18,7 @@ field cuda_version "$(readlink -f /usr/local/cuda 2>/dev/null || true)"
 field linger "$(timeout 3 loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null || true)"
 fi
 field cpu_total "$(awk '/^cpu / {for(i=2;i<=9;i++) s+=$i; print s; exit}' /proc/stat)"
+field load_average_1m "$(awk '{print $1; exit}' /proc/loadavg 2>/dev/null || true)"
 field cpu_idle "$(awk '/^cpu / {print $5+$6; exit}' /proc/stat)"
 field memory_total "$(awk '/^MemTotal:/ {printf "%.0f",$2*1024}' /proc/meminfo)"
 field memory_available "$(awk '/^MemAvailable:/ {printf "%.0f",$2*1024}' /proc/meminfo)"
@@ -25,6 +26,9 @@ field swap_used "$(awk '/^SwapTotal:/ {t=$2} /^SwapFree:/ {f=$2} END {printf "%.
 if command -v nvidia-smi >/dev/null 2>&1; then
   timeout 3 nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | sed 's/^/gpu\t/' || true
 fi
-for f in /sys/devices/platform/17000000.gpu/load /sys/devices/gpu.0/load; do
-  if [ -r "$f" ]; then field gpu_usage "$(awk '{print $1/10}' "$f")"; break; fi
+for f in /sys/devices/platform/17000000.gpu/load /sys/devices/gpu.0/load /sys/class/devfreq/*.gpu/device/load; do
+  if [ -r "$f" ]; then
+    load=$(awk 'NR==1 && $1 ~ /^[0-9]+([.][0-9]+)?$/ {print $1/10}' "$f" 2>/dev/null || true)
+    if [ -n "$load" ]; then field gpu_usage "$load"; break; fi
+  fi
 done

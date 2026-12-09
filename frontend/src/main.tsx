@@ -102,14 +102,14 @@ function App() {
         </button>
         <button
           className="mobile-brand"
-          aria-label="AscNet 节点工作空间"
+          aria-label="AscInferNet 节点工作空间"
           onClick={() => {
             useUI.getState().showNodes();
             close();
           }}
         >
           <BrandMark size={24} />
-          <strong>AscNet</strong>
+          <strong>AscInferNet</strong>
           <span>v4</span>
         </button>
         <button

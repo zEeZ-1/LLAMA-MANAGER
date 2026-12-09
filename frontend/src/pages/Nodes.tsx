@@ -1,7 +1,8 @@
-import { MemoryBar, NetworkCanvas } from "../components/NetworkCanvas";
+import { NodeLoad } from "../components/NodeLoad";
+import { NetworkCanvas } from "../components/NetworkCanvas";
 import { useUI } from "../services/ui";
 import { useEffect, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Cpu,
   Network,
@@ -18,14 +19,7 @@ import {
   ArrowLeft,
   MessageSquare,
 } from "lucide-react";
-import {
-  api,
-  bytes,
-  errorText,
-  gpuMemory,
-  percent,
-  useNodes,
-} from "../services/api";
+import { api, bytes, errorText, gpuMemory, useNodes } from "../services/api";
 import type { Node, Worker, Job, Release } from "../types";
 
 const connectionNames: Record<string, string> = {
@@ -79,6 +73,14 @@ export function Nodes() {
     if (selectedNodeId && query.data && !selectedNode) setSelectedNodeId(null);
   }, [selectedNodeId, selectedNode, query.data]);
   const client = useQueryClient();
+  const clearCache = useMutation({
+    mutationFn: (nodeId: string) =>
+      api<{ available_before_bytes: number; available_after_bytes: number }>(
+        `/nodes/${nodeId}/cache/clear`,
+        { method: "POST" },
+      ),
+    onSuccess: () => client.invalidateQueries({ queryKey: ["nodes"] }),
+  });
   const [connect, setConnect] = useState<Node | "new" | null>(null);
   const [edit, setEdit] = useState<Node | null>(null);
   const [details, setDetails] = useState<string | null>(null);
@@ -234,7 +236,6 @@ export function Nodes() {
                     <span>系统内存</span>
                     <strong>{bytes(node.memory_info.total)}</strong>
                     <small>{bytes(node.memory_info.available)} 可用</small>
-                    <MemoryBar node={node} />
                   </div>
                   <div>
                     <span>
@@ -253,6 +254,7 @@ export function Nodes() {
                     </small>
                   </div>
                 </div>
+                <NodeLoad node={node} />
                 <div className="node-gpus">
                   {node.devices.map((d) => (
                     <div key={d.id}>
@@ -310,18 +312,12 @@ export function Nodes() {
                     <dd>{node.hostname}</dd>
                     <dt>操作系统</dt>
                     <dd>{node.os}</dd>
-                    <dt>CPU 使用率</dt>
-                    <dd>{percent(node.cpu_info.usage_percent)}</dd>
-                    <dt>内存使用率</dt>
-                    <dd>{percent(node.memory_info.usage_percent)}</dd>
                     {node.devices.map((d) => (
                       <div className="detail-device" key={d.id}>
                         <dt>GPU / 驱动</dt>
                         <dd>
                           {d.name} / {d.driver || "未提供"}
                         </dd>
-                        <dt>GPU 使用率</dt>
-                        <dd>{percent(d.properties.utilization_percent)}</dd>
                       </div>
                     ))}
                     {node.ssh && (
@@ -544,6 +540,19 @@ export function Nodes() {
                     </div>
                   </div>
                 ))}
+                {clearCache.variables === node.id && clearCache.isSuccess && (
+                  <div className="notice" role="status">
+                    系统缓存已清除 · 可用内存{" "}
+                    {bytes(clearCache.data.available_before_bytes)}
+                    {" → "}
+                    {bytes(clearCache.data.available_after_bytes)}
+                  </div>
+                )}
+                {clearCache.variables === node.id && clearCache.isError && (
+                  <div className="error" role="alert">
+                    {errorText(clearCache.error)}
+                  </div>
+                )}
                 <div className="card-footer">
                   <button
                     onClick={() =>
@@ -551,6 +560,17 @@ export function Nodes() {
                     }
                   >
                     {details === node.id ? "收起详情" : "查看详情"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      clearCache.isPending || node.connection_state !== "online"
+                    }
+                    onClick={() => clearCache.mutate(node.id)}
+                  >
+                    {clearCache.variables === node.id && clearCache.isPending
+                      ? "正在清除…"
+                      : "清除系统缓存"}
                   </button>
                   {node.role === "rpc_worker" && (
                     <>

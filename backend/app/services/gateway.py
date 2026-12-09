@@ -5,6 +5,8 @@ import httpx
 from fastapi import HTTPException, Request
 from starlette.responses import Response, StreamingResponse
 
+from .instance_performance import CompletionEvents, RequestTokens
+
 
 class Gateway:
     def __init__(self, settings, manager, client, media=None):
@@ -84,6 +86,14 @@ class Gateway:
         if self.active >= self.settings.limits.max_concurrent_chats:
             raise HTTPException(429, "Concurrent chat limit reached; try again later")
         self.active += 1
+        performance = self.manager.performance
+        performance.request_started(instance_id)
+        tokens = RequestTokens()
+
+        def finish():
+            self.active -= 1
+            performance.request_finished(instance_id)
+
         upstream = None
         try:
             body = (
@@ -92,6 +102,8 @@ class Gateway:
                 else payload.model_dump(exclude_none=True)
             )
             body["model"] = instance["id"]
+            if payload.stream:
+                body.update(timings_per_token=True, return_progress=True)
             upstream = await self._until_disconnect(
                 self.client.send(
                     self.client.build_request(
@@ -136,14 +148,20 @@ class Gateway:
                     ),
                     request,
                 )
+                try:
+                    performance.observe(
+                        instance_id, tokens, json.loads(data), streaming=False
+                    )
+                except (ValueError, RecursionError):
+                    pass
                 await upstream.aclose()
-                self.active -= 1
+                finish()
                 return Response(data, media_type="application/json")
         except BaseException as exc:
             with anyio.CancelScope(shield=True):
                 if upstream:
                     await upstream.aclose()
-                self.active -= 1
+                finish()
             if isinstance(exc, httpx.HTTPError):
                 raise HTTPException(
                     502, "llama-server connection failed or timed out"
@@ -158,6 +176,7 @@ class Gateway:
             watcher = asyncio.create_task(disconnected())
             pending = None
             total = 0
+            events = CompletionEvents()
             try:
                 iterator = upstream.aiter_bytes().__aiter__()
                 while True:
@@ -174,6 +193,8 @@ class Gateway:
                     total += len(chunk)
                     if total > self.settings.limits.max_response_bytes:
                         raise ValueError("Response exceeded byte limit")
+                    for event in events.feed(chunk):
+                        performance.observe(instance_id, tokens, event)
                     yield chunk
             except (httpx.HTTPError, ValueError) as exc:
                 yield (
@@ -190,7 +211,7 @@ class Gateway:
                         watcher, *([pending] if pending else []), return_exceptions=True
                     )
                     await upstream.aclose()
-                    self.active -= 1
+                    finish()
 
         return StreamingResponse(
             chunks(),

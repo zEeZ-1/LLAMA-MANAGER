@@ -7,6 +7,7 @@
 | GET | `/health` | 管理健康、运行时是否存在、活动 Chat 数、目录扫描状态 |
 | GET | `/nodes` | `{nodes: Node[]}` |
 | GET | `/nodes/{node_id}` | 单个节点资源及模型、实例计数 |
+| POST | `/nodes/{node_id}/cache/clear` | 同步并清除所选 Linux 节点的文件页缓存与可回收内核缓存，返回 `available_before_bytes` 和 `available_after_bytes` |
 | GET | `/models?node_id=local` | `{models: Model[], last_scan, rejected_files}`，不包含绝对路径 |
 | POST | `/models/refresh` | 202，后台安排扫描，不阻塞 HTTP 等待文件扫描 |
 | GET | `/models/{model_id}` | 单模型公开信息 |
@@ -16,6 +17,8 @@
 | DELETE | `/instances/{id}` | 优雅终止，等待退出；幂等，保留 STOPPED 历史记录，但不再出现在默认列表和节点实例计数中 |
 | GET | `/instances/{id}/logs` | `{text: string}`，最多最后 32 KiB |
 | POST | `/instances/{id}/chat/completions` | JSON 或 SSE；必须 READY |
+
+系统缓存清理使用固定命令 `sudo -n /usr/sbin/sysctl -q -w vm.drop_caches=3`。本机由管理服务账号执行，远端由已连接的 SSH 账号执行。执行账号需具备该命令的免交互执行权限。清理完成后刷新所选节点的资源采样。
 
 创建实例：
 
@@ -171,3 +174,27 @@ RPC 操作任务返回 worker_id，去重范围为节点、操作和具体 RPC�
 DELETE /workers/{id} 支持 `{process_identity:{pid,start_time,boot_id},force:false}`；即使 process_identity 显式为 null，也不能误删后来启动的新进程。force 只允许已确认中断外部连接，不能绕过本平台实例 claim、账户权限、进程 / 服务身份检查。删除保留历史元数据，发现外部 RPC 时保留程序文件；系统级 / 其他账户服务只显示权限限制。
 
 `POST /nodes/{id}/host-key/trust` 新增 replace_machine:true，用户明确确认同 IP 换机后，核查无资源占用，归档旧 worker、清除机器身份 / 凭据引用，保留历史，再执行新密码登录。replace:true 仍只表示同意更换 SSH 主机密钥，不隐式删除旧 RPC 绑定。默认端口 22 使用裸 IP 的受信记录，其他端口用 [IP]:port。
+
+## 资源与性能监测
+
+`GET /api/v1/instances` 与 `GET /api/v1/instances/{id}` 返回可空的 `performance`。AscNet 接受并转发的请求计入 `requests_total`，尚未结束的请求计入 `requests_in_flight`。计数从本次管理进程启动后开始，不含绕过 AscNet 直连引擎的请求。
+
+实例启动时，AscNet 为 llama-server 启用 `--metrics`。就绪实例的原生指标通常每约 0.65 秒采样一次。数据包括引擎运行中和排队请求数、预填充和生成吞吐、输入与输出 token 累计。已处理 token 是引擎实际处理的输入加生成 token，缓存复用单独列出。吞吐使用引擎采样窗口内的处理速率，长请求可能在阶段完成后才更新。过期时隐藏速率和引擎队列数据，保留最后一次累计值和采样时间。
+
+`GET /api/v1/nodes` 与 `GET /api/v1/nodes/{id}` 提供整机 CPU 使用率、1 分钟负载、系统内存，以及每个 GPU 的利用率和显存信息。控制机通常每 5 秒采样，远端通过现有 SSH 采样，默认 30 秒。实例详情按 RPC 设备分配关联节点，所示负载属于整机和整张 GPU。
+
+浏览器通过 `GET /api/v1/instances/performance/stream` 的 SSE 订阅活动实例。后台采样进程依次读取 llama-server 的 `/metrics` 和 `/slots`。运行中的 `next_token.n_decoded` 提供逐步增加的原生生成计数，预填充采用 `n_prompt_tokens_processed` 与引擎累计输入计数。运行中的生成计数和已完成总量对账，槽位释放后避免重复计入。合计吞吐按相邻采样之间的实际耗时计算，等于预填充加生成，生成计数包含思考。若原生进度接口等候当前计算批次，单次采样间隔可能超过标称周期。
+
+原生 slot 路径覆盖直连和网关请求。若 `/slots` 缺失，AscNet 用经网关的流式响应事件计算实时增量。引擎级已观测请求数由 slot 任务 ID 变化记录。快于采样间隔且同一 slot 连续完成的请求仍计入原生 token 累计，但可能只观测到最后一个任务。经 AscNet API 的累计请求数独立统计。
+
+实例详情展示滚动吞吐和窗口内新增 token 曲线。`GET /api/v1/instances/{id}/performance/history` 提供最近约 60 秒的原生采样，关闭详情或刷新后仍可查看近期曲线。旧后台通过维护期间的本机采样桥获取同源短时快照。只有原生 SSE 不可用时才读快照，超过三秒的数据会停用，重启加载新版后台后使用原生 SSE。
+
+预填充曲线沿用采样间隔口径，便于与生成吞吐相加。详情另显示引擎计时速度 `prefill_engine_rate`，计算式为原生 `prompt_tokens_total` 的增量除以 `prompt_seconds_total` 的增量。无新预填充时保留最近一次有效值。首次采样时可查看引擎自启动以来的均速 `prefill_engine_average`。
+
+### 接口边界
+
+- llama-server 的原生 `/metrics` 提供当前处理和排队数，累计请求数由 AscNet 网关维护。引擎级累计请求数没有直接接口。
+- RPC 没有提供按实例分摊的 GPU 利用率和显存。Jetson 的 GPU 与 CPU 共用系统内存，可显示系统内存和 GPU 利用率。
+- 不支持 `--metrics` 的运行时、未启用指标的旧进程或不提供 GPU 采样的设备，会显示缺失或过期状态。
+
+原生指标接口参见 [llama.cpp 服务说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#get-metrics-prometheus-compatible-metrics-exporter)。

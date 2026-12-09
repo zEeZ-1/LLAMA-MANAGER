@@ -30,6 +30,7 @@ TEXT_ARCHES = {
     "internlm2",
     "minicpm",
     "minicpm3",
+    "minicpm5_moe",
     "qwen2vl",
     "qwen3vl",
     "qwen3vlmoe",

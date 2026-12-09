@@ -1,4 +1,4 @@
-# AscNet · v4
+# AscInferNet · v4
 
 轻量的 llama.cpp 推理工作台，支持单机和 SSH 集中管理的多机 RPC。包含模型包自动发现、图文实例、图片对话、流式 Chat 和本地多会话。WebUI 参考 EXO，采用没有页面导航栏的三栏工作空间：左侧会话列表，中间节点 / 对话，右侧实例与模型管理。
 
@@ -10,11 +10,11 @@ V3 Image 增加独立模型目录、格式 / 类型识别、多模态实例和�
 
 v3.2 重构为常驻三栏工作空间：点击中间节点进入控制详情，在右侧直接选择模型、填写参数并创建 / 删除实例，从左侧进入历史对话。创建草稿和生成任务在查看节点时保留。见 [v3.2 设计与发布记录](docs/development_v3_2.md) 和 [验证记录](docs/validation_v3_2.md)。[v3.1](docs/development_v3_1.md) 是此前的品牌与页面式界面版本。
 
-AscNet 支持选择 llama.cpp、myllama v4 或 myllama v5，并提供按节点可用内存估算的配置推荐。见 [v4 开发说明](docs/development_v4.md) 与 [验证记录](docs/validation_v4.md)。
+AscInferNet 支持选择 llama.cpp、myllama v4 或 myllama v5，并提供按节点可用内存估算的配置推荐。见 [v4 开发说明](docs/development_v4.md) 与 [验证记录](docs/validation_v4.md)。
 
 ## 自主优化推理后端
 
-[`myllama/`](myllama/README.md) 保存并发布自主优化的 llama.cpp 后端，目前包含 `myllama_v1` 至 `myllama_v5` 的源码、脚本、实验记录和校验清单。原生运行包通过对应 GitHub Release 附件下载，模型权重单独提供。
+[`myllama/`](myllama/README.md) 保存并发布自主优化的 llama.cpp 后端，目前包含 `myllama_v1` 至 `myllama_v5` 的源码、脚本、实验记录和校验清单。原生运行包通过对应 GitHub Release 附件下载，模型权重单独提供。MiniCPM5 使用 [myllama v5 MiniCPM5 扩展](myllama/releases/myllama_v5_minicpm5/README.md)。
 
 ## 快速开始
 

@@ -468,6 +468,37 @@ class RemoteManager:
         self.node(identifier)
         return await self.jobs.submit(identifier, "refresh", work)
 
+    async def clear_system_cache(self, identifier):
+        async with self.operations:
+            node = self.node(identifier)
+            if node["connection_state"] != "online":
+                raise ManagerError("node_offline", "请先连接远端节点")
+            try:
+                output = await self.ssh.script(
+                    node, scripts.CLEAR_SYSTEM_CACHE, timeout=40
+                )
+            except ManagerError as exc:
+                if exc.code == "remote_command_failed":
+                    raise ManagerError(
+                        "cache_clear_failed",
+                        f"清除远端系统缓存失败：{exc.detail['message'].strip()[:300]}",
+                    ) from exc
+                raise
+            sample = parse_inventory(output)
+            keys = ("available_before_bytes", "available_after_bytes")
+            if not all(
+                sample.get(key, "").isascii() and sample[key].isdigit() for key in keys
+            ):
+                raise ManagerError(
+                    "cache_sample_invalid", "远端未返回有效的可用内存数据"
+                )
+            try:
+                await self.collect(node, full=False)
+            except ManagerError:
+                # The cache command succeeded. Collect records the separate sampling error.
+                pass
+            return {key: int(sample[key]) for key in keys}
+
     async def add_worker(self, identifier, body):
         async with self.operations:
             node = self.node(identifier)

@@ -6,6 +6,7 @@ runtime:
   myllama_v4_root: ./myllama/releases/myllama_v4
   myllama_v4_cuda_lib_dir: /usr/local/cuda-13.2/lib64
   myllama_v5_root: ./myllama/releases/myllama_v5
+  myllama_v5_minicpm_root: null
   myllama_v5_cuda_lib_dir: /usr/local/cuda-13.2/lib64
   llama_cpp:
     root: ./inference_backends/llama.cpp

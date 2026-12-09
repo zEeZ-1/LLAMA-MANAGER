@@ -46,6 +46,7 @@ export interface Node {
   cpu_info: {
     name: string;
     logical_count: number | null;
+    load_average_1m?: number | null;
     usage_percent: number | null;
   };
   memory_info: {
@@ -121,6 +122,44 @@ export type InstanceStatus =
   | "stopping"
   | "stopped"
   | "failed";
+export type PerformanceHistoryPoint = [
+  at: number,
+  promptTokens: number,
+  generatedTokens: number,
+  promptRate: number | null,
+  decodeRate: number | null,
+  totalRate: number | null,
+];
+export interface LiveInferenceMetrics {
+  source?: "engine" | "gateway";
+  running_requests?: number;
+  requests_observed?: number;
+  sampled_at?: string;
+  prompt_tokens: number | null;
+  generated_tokens: number | null;
+  total_tokens: number | null;
+  prompt_rate: number | null;
+  decode_rate: number | null;
+  total_rate: number | null;
+}
+export interface InstancePerformance {
+  live?: LiveInferenceMetrics | null;
+  requests_total?: number;
+  requests_in_flight?: number;
+  running_requests?: number;
+  queued_requests?: number;
+  prompt_tokens?: number;
+  cached_prompt_tokens?: number;
+  generated_tokens?: number;
+  processed_tokens?: number;
+  prompt_tokens_per_second?: number;
+  prefill_engine_rate?: number | null;
+  prefill_engine_average?: number | null;
+  generation_tokens_per_second?: number;
+  sampled_at: string | null;
+  stale: boolean;
+  reason: string | null;
+}
 export interface Instance {
   capabilities?: {
     image_input: boolean;
@@ -135,9 +174,17 @@ export interface Instance {
   runtime_type: string;
   status: InstanceStatus;
   config: InstanceConfig;
+  performance?: InstancePerformance | null;
   runtime: {
     pid: number | null;
     internal_port: number;
+    assets?: {
+      architecture?: string | null;
+      relative_path?: string | null;
+      size_bytes?: number | null;
+      variant_id?: string | null;
+    };
+
     placement?: {
       worker_ids: string[];
       device_names: string[];

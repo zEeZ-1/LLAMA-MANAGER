@@ -39,14 +39,14 @@ export function ConversationList({ onClose }: { onClose: () => void }) {
       <div className="conversation-brand">
         <button
           className="ascnet-brand"
-          aria-label="AscNet 节点工作空间"
+          aria-label="AscInferNet 节点工作空间"
           onClick={() => {
             ui.showNodes();
             onClose();
           }}
         >
           <BrandMark size={30} />
-          <span>AscNet</span>
+          <span>AscInferNet</span>
           <span className="version-tag">v4</span>
         </button>
         <button

@@ -16,6 +16,8 @@ import { Status } from "./Status";
 import { CreateInstance } from "./CreateInstance";
 import { ModelLibrary } from "./ModelLibrary";
 import { InstanceDetail } from "./InstanceDetail";
+import { InstancePerformance } from "./InstancePerformance";
+import { useInstancePerformanceStream } from "../services/useInstancePerformanceStream";
 import { InstanceFailure } from "./InstanceFailure";
 
 export function InstancePanel({ onClose }: { onClose: () => void }) {
@@ -44,8 +46,17 @@ export function InstancePanel({ onClose }: { onClose: () => void }) {
   }, [createModel, createRequest]);
   const records = instances.data?.instances || [];
   const ready = records.filter((i) => i.status === "ready");
-  const selected = records.find((i) => i.id === detail);
-  const matching = records.filter(
+  const {
+    snapshots: live,
+    histories,
+    state: monitorState,
+  } = useInstancePerformanceStream();
+  const current = records.map((instance) => ({
+    ...instance,
+    performance: live[instance.id] ?? instance.performance,
+  }));
+  const selected = current.find((i) => i.id === detail);
+  const matching = current.filter(
     (i) =>
       filter === "all" ||
       i.status === filter ||
@@ -156,12 +167,16 @@ export function InstancePanel({ onClose }: { onClose: () => void }) {
                       : `${i.config.n_gpu_layers} 层`}
                   </b>
                 </span>
+                <span title="llama-server 运行端口">
+                  端口 <b>{i.runtime.internal_port ?? "—"}</b>
+                </span>
               </div>
               {!!i.runtime.placement?.device_names?.length && (
                 <p className="managed-instance-devices">
                   {i.runtime.placement.device_names.join(" · ")}
                 </p>
               )}
+              <InstancePerformance instance={i} compact />
               <InstanceFailure instance={i} compact />
               <div className="managed-instance-actions">
                 <button
@@ -235,7 +250,12 @@ export function InstancePanel({ onClose }: { onClose: () => void }) {
         />
       )}
       {selected && (
-        <InstanceDetail instance={selected} onClose={() => setDetail(null)} />
+        <InstanceDetail
+          instance={selected}
+          monitorState={monitorState}
+          bridgeHistory={histories[selected.id]}
+          onClose={() => setDetail(null)}
+        />
       )}
     </aside>
   );

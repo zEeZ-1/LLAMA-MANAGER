@@ -224,7 +224,7 @@ export function ModelLibrary({
             <p>
               {files.length
                 ? "试试其他名称、架构，或切换模型类型。"
-                : "在 models/ 中为每个模型建立独立文件夹，放入主权重与匹配的投影文件，AscNet 会自动发现。"}
+                : "在 models/ 中为每个模型建立独立文件夹，放入主权重与匹配的投影文件，AscInferNet 会自动发现。"}
             </p>
             {files.length > 0 && (
               <button

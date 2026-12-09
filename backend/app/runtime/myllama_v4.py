@@ -15,6 +15,7 @@ BASE_COMMIT = "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab"
 
 class MyLlamaV4Adapter(LlamaCppAdapter):
     label = "myllama v4"
+    text_architectures = frozenset({"qwen35moe"})
     max_context = MAX_CONTEXT
     max_batch = BATCH
     lookahead = 4
@@ -57,10 +58,13 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             return f"{self.label} 需要同一上游基线的 RPC worker"
         return None
 
-    def configure(self, config, model):
+    def validate_config_placement(self, config, model):
         devices = config.placement.devices
-        if model.get("architecture") != "qwen35moe" or config.modality != "text":
-            raise ValueError(f"{self.label} 发布配置支持 Qwen3.5 MoE 文本推理")
+        if (
+            model.get("architecture") not in self.text_architectures
+            or config.modality != "text"
+        ):
+            raise ValueError(f"{self.label} 不支持所选模型或输入类型")
         if (
             config.placement.mode != "rpc"
             or len(devices) != 3
@@ -73,6 +77,9 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             raise ValueError(
                 f"{self.label} 需要按「远端 RPC、本机 CUDA、远端 RPC」顺序选择三个设备"
             )
+
+    def configure(self, config, model):
+        self.validate_config_placement(config, model)
         if not MIN_CONTEXT <= config.context_size <= self.max_context:
             raise ValueError(
                 f"{self.label} 总上下文须为 {MIN_CONTEXT} 至 {self.max_context}"
@@ -81,9 +88,13 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
         # equal to the effective context checked by the rolling profile.
         if config.context_size % (CONTEXT_STEP * config.parallel):
             raise ValueError(f"{self.label} 总上下文须为 256 × 并行 slot 数的倍数")
+        return self.runtime_defaults(config, min(self.max_batch, config.context_size))
+
+    @staticmethod
+    def runtime_defaults(config, batch_size):
         return config.model_copy(
             update={
-                "batch_size": min(self.max_batch, config.context_size),
+                "batch_size": batch_size,
                 "ubatch_size": UBATCH,
                 "threads": 4,
                 "n_gpu_layers": 999,
@@ -95,11 +106,13 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
 
     def command(self, instance, model):
         first = instance["runtime"]["placement"]["rpc_endpoints"][0]
-        return super().command(instance, model) + [
-            "--rpc-prefill-schedule",
-            "pipeline",
-            "--rpc-prefill-window",
-            str(WINDOW),
+        return self.tuned_command(instance, model) + [
+            "--override-tensor",
+            f"^token_embd[.]weight$=RPC0[{first}]",
+        ]
+
+    def tuned_command(self, instance, model):
+        cmd = super().command(instance, model) + [
             "--spec-type",
             "none",
             "--load-mode",
@@ -112,14 +125,20 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             "0",
             "--no-context-shift",
             "--no-mmproj",
-            "--override-tensor",
-            f"^token_embd[.]weight$=RPC0[{first}]",
         ]
+        if instance["runtime"].get("placement"):
+            cmd += [
+                "--rpc-prefill-schedule",
+                "pipeline",
+                "--rpc-prefill-window",
+                str(WINDOW),
+            ]
+        return cmd
 
     def profile_path(self, instance_id):
         return self.settings.storage.logs / f"{instance_id}.v4.profile"
 
-    def launch_environment(self, profile):
+    def launch_environment(self, profile, *, environ=None):
         prefixes = (
             "LLAMA_ARG_",
             "MYLLAMA_ROLL_",
@@ -131,7 +150,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
         )
         env = {
             key: value
-            for key, value in os.environ.items()
+            for key, value in (os.environ if environ is None else environ).items()
             if not key.startswith(prefixes)
         }
         env.pop("MYLLAMA_PREFILL_GENERAL", None)
@@ -159,10 +178,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
         )
         return env
 
-    async def start(self, instance, model):
-        if reason := self.availability():
-            raise ValueError(reason)
-        placement = instance["runtime"]["placement"]
+    def validate_runtime_placement(self, placement):
         if (
             len(placement["rpc_endpoints"]) != 2
             or len(
@@ -179,6 +195,11 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             raise ValueError(
                 f"{self.label} 需要两台单 GPU RPC worker 及控制机 CUDA0，且 RPC 版本须匹配"
             )
+
+    async def start(self, instance, model):
+        if reason := self.availability():
+            raise ValueError(reason)
+        self.validate_runtime_placement(instance["runtime"]["placement"])
         cfg = instance["config"]
         template = (self.root / "profiles/default.profile").read_text()
         header, separator, calibration = template.partition("\n")
