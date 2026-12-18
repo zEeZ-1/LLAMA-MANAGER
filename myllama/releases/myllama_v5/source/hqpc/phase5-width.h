@@ -23,12 +23,19 @@ struct phase5_policy {
     std::vector<sample> samples;
     size_t cursor = 0;
     unsigned fitted = 0;
+    bool gpu_feedback = true;
+    bool model_stock_release = true;
 
     void init_from_env() {
         if (const char * cfg = std::getenv("PHASE5_RULE")) {
             std::istringstream in(cfg);
             in >> mode >> base >> floor >> smooth >> init[0] >> init[1] >> init[2] >> target;
             if (mode=="dmb") in >> net_slope;
+            std::string variant;
+            if (in >> variant) {
+                gpu_feedback = variant != "legacy" && variant != "slots";
+                model_stock_release = variant != "legacy";
+            }
         }
         samples.reserve(30);
     }
@@ -38,6 +45,7 @@ struct phase5_policy {
         if (samples.size() < 5) return false;
         double best = 1e100;
         bool found = false;
+        std::array<double,3> candidate{};
         for (unsigned mask=1; mask<8; ++mask) {
             std::array<unsigned,3> cols{};
             unsigned n=0;
@@ -60,7 +68,12 @@ struct phase5_policy {
                     for (unsigned k=j;k<=n;++k) m[i][k]-=r*m[j][k];
                 }
             }
-            if (singular) continue;
+            if (singular) {
+                // With a constant chunk size the intercept and the linear
+                // cost are not identifiable, even if a submodel fits exactly.
+                if (gpu_feedback && mask==7) return false;
+                continue;
+            }
             std::array<double,3> v{};
             for (unsigned i=0;i<n;++i) v[cols[i]]=m[i][n];
             if (*std::min_element(v.begin(),v.end()) < -1e-8) continue;
@@ -69,14 +82,48 @@ struct phase5_policy {
                 double residual=(s[0]*v[0]+s[1]*v[1]+s[2]*v[2])-s[3];
                 loss+=residual*residual;
             }
-            if (loss<best) {best=loss;online=v;found=true;}
+            if (loss<best) {best=loss;candidate=v;found=true;}
         }
-        if (found) ++fitted;
-        return found;
+        if (!found) return false;
+        if (gpu_feedback) {
+            const double initial=base/1024.;
+            const double goal=target>0 ? target : init[0]*initial*initial+init[1]*initial;
+            // A non-positive time budget admits no positive root. Keep the
+            // last usable model, including the startup model on the first fit.
+            if (candidate[2]>=goal || !(candidate[0]>0 || candidate[1]>0)) return false;
+            // For a positive startup projection/FFN cost, an NNLS solution
+            // pinned to zero linear cost on the short online trace is
+            // underconstrained. Keep the last usable fit and retry next sample.
+            if (init[1]>0 && candidate[1]<=0) return false;
+        }
+        online=candidate;
+        ++fitted;
+        return true;
     }
 
     void observe(ggml_rolling_session * stream, const llama_rolling_plan & roll) {
         if (mode!="dcpp" || samples.size()>=30 || !stream) return;
+        if (gpu_feedback) {
+            // Consume only completed Rank 0 GPU observations visible at
+            // this decision. Missing data never becomes a boundary label.
+            const auto now=ggml_time_us();
+            for (; cursor<roll.committed.size() && cursor<30; ++cursor) {
+                const auto & event=roll.observed_gpu[cursor%roll.physical_slots];
+                if (event.block>cursor+1) continue;
+                if (event.block!=cursor+1 || event.start<=0 || event.end<=event.start || event.end>now) break;
+                const auto & chunk=roll.committed[cursor];
+                const auto prefix=roll.position.empty()?chunk.prefix:roll.position[chunk.prefix];
+                const double c=chunk.size/1024., h=prefix/1024.;
+                const double elapsed=(event.end-event.start)/1000.;
+                samples.push_back({c*(c+h),c,1.,elapsed});
+                const bool updated=fit();
+                if (getenv("GGML_PIPELINE_TRACE")) {
+                    fprintf(stderr,"dcpp-gpu k=%zu us=%lld end=%lld sample_ms=%.6f count=%zu accepted=%d\n",
+                            cursor+1,(long long)now,(long long)event.end,elapsed,samples.size(),int(updated));
+                }
+            }
+            return;
+        }
         std::array<int64_t,30> us{};
         auto take = phase5_feedback_read(stream,cursor,us.data(),std::min(30-samples.size(),us.size()));
         for (size_t i=0;i<take && cursor<roll.committed.size();++i,++cursor) {
@@ -99,7 +146,7 @@ struct phase5_policy {
         const double b=(history?1.:2.)*v[0]*x+v[1];
         const double delta=goal-(history?v[2]:0);
         const double disc=b*b+4*v[0]*delta;
-        const bool curvature=mode=="dck" ? v[0]>0 : v[0]!=0;
+        const bool curvature=mode=="dck" ? v[0]>0 : v[0]!=0 || (gpu_feedback && b>0);
         if (delta>0 && disc>=0 && b+std::sqrt(disc)>0 && curvature) {
             const double raw=2048*delta/(b+std::sqrt(disc));
             const double adjusted=base+smooth*(raw-base);

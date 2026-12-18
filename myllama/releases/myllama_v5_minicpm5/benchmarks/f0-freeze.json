@@ -1,0 +1,28 @@
+{
+  "baseline": "F0",
+  "frozen_date": "2026-12-18",
+  "base_release": "myllama_v5",
+  "configuration": {
+    "chunk_scheduler": "HQPC-H4-Exact-Fixed1024",
+    "H": 4,
+    "Q": 2,
+    "P": 6,
+    "W": 8,
+    "reserve": 4096,
+    "grid": 19,
+    "beam": 0,
+    "reference": [
+      "Fixed1024"
+    ]
+  },
+  "rule": "hq 4096 256 0.75 0 0 0 0 grid=19 exact=0",
+  "reference_profile": "phase8-v1 fixed-min 0 1024",
+  "profile": "service.profile",
+  "calibration": "results/selected.cost",
+  "controller_hashes": {
+    "libllama.so.1": "ae5fbd7623ff43c02762c50501fbdb2f18d4d2564f58479a436b54b15cf6e9fd",
+    "libggml-base.so.1": "1958a85a6412d420575529c23c51f437ddd77ded966b2878fbe3bbf815364c2a",
+    "libllama-server-impl.so": "12fbafbe353173cf465d868fdf707cd932265c78cbf78601ff6ebfe8c6922be7"
+  },
+  "service_profile_header": "rolling-v1 4096 8 8192 8192"
+}

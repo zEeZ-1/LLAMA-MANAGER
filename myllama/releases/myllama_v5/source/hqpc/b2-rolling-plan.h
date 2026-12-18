@@ -19,6 +19,8 @@ struct llama_rolling_plan {
         clocks free{};
         std::array<double,8> rank0_start{}, release{};
         size_t blocks=0;
+        size_t retired=0;
+        std::array<bool,8> emits{};
         double host=0;
         std::array<double,8> prepare{}, ready{}, dispatch{}, submit{};
         std::array<double,8> credit_release{};
@@ -52,6 +54,7 @@ struct llama_rolling_plan {
     bool layout_water=false, preview_mixed=false, queued_dispatch=false;
     uint32_t blind_choice=0;
     bool dispatch_calendar=false, observed_calendar=false;
+    bool grouped_release=false;
     std::array<hqpc_gpu_observation,8> observed_gpu{};
     struct host_timing {
         // Milliseconds, frozen from the HQPC P-scan host traces.
@@ -65,6 +68,50 @@ struct llama_rolling_plan {
     double prior_rate=1.;
     size_t visited=0, flat_scores=0, scored=0;
     bool retrained=false;
+    unsigned prefix_features=0, prefix_scope=0;
+    std::array<std::array<double,16>,3> prefix_weights{};
+    std::array<double,2> prefix_egress{};
+
+    bool load_prefix_model(const char * file, uint32_t ctx) {
+        std::ifstream in(std::string(file)+".m1long");
+        if (!in.is_open()) return true;
+        std::string tag;
+        if (!(in>>tag>>prefix_features>>prefix_scope>>prefix_egress[0]>>prefix_egress[1]) ||
+            tag!="m1-prefix-v1" || (prefix_features!=4 && prefix_features!=9 && prefix_features!=16) ||
+            prefix_scope<ctx || !std::isfinite(prefix_egress[0]) || !std::isfinite(prefix_egress[1])) return false;
+        for (auto & rank_weights:prefix_weights) {
+            for (unsigned i=0; i<prefix_features; ++i) {
+                if (!(in>>rank_weights[i]) || !std::isfinite(rank_weights[i])) return false;
+            }
+        }
+        return (in>>std::ws).eof();
+    }
+
+    double observed_rank0_tail(uint32_t c) const {
+        if (!prefix_features) return rank0_tail;
+        return std::max(0.,prefix_egress[0]+prefix_egress[1]*(c/1024.));
+    }
+
+    double prefix_service(size_t rank_id,uint32_t c,uint32_t width,unsigned outputs) const {
+        const double c1=c/1024.0;
+        const auto & w=prefix_weights[rank_id];
+        double value=w[0]+w[1]*c1+w[2]*c1*(width/4096.0)+w[3]*outputs;
+        if (prefix_features>4) {
+            constexpr std::array<uint32_t,5> k_knots{8192,16384,32768,65536,98304};
+            for (size_t i=0; i<k_knots.size(); ++i) {
+                if (width>k_knots[i]) value+=w[4+i]*c1*((width-k_knots[i])/4096.0);
+            }
+        }
+        if (prefix_features>9) {
+            constexpr std::array<uint32_t,6> c_knots{32,64,128,256,512,768};
+            for (size_t i=0; i<c_knots.size(); ++i) {
+                if (c>c_knots[i]) value+=w[9+i]*((c-c_knots[i])/1024.0);
+            }
+            if (c==1) value+=w[15];
+        }
+        if (rank_id==0) value+=observed_rank0_tail(c);
+        return std::max(.01,value);
+    }
     double setup_initial=0., setup_bias=0., rank0_tail=0.;
     std::array<double,2> boundary_ms{};
 
@@ -114,6 +161,7 @@ struct llama_rolling_plan {
             }
             if (observed_calendar && !load_timing(calibrated)) return false;
             if (observed_calendar && !value_cfg.read(std::string(b2_path)+".p7")) return false;
+            if (!load_prefix_model(b2_path,ctx)) return false;
             b2_enabled=true;
         }
         b2_cap=reserve;
@@ -169,7 +217,8 @@ struct llama_rolling_plan {
             const auto width=((prefix+c+255)/256)*256;
             const auto extra=b2_output_prefix.empty()?0:b2_output_prefix[p+c]-b2_output_prefix[p];
             const auto & a=b2_cost[j];
-            base=std::max(0.01,a[0]+a[1]*(c/1024.0)+a[2]*(c*double(width)/(4096.0*1024))+a[3]*extra);
+            base=prefix_features ? prefix_service(j,c,width,extra) :
+                std::max(0.01,a[0]+a[1]*(c/1024.0)+a[2]*(c*double(width)/(4096.0*1024))+a[3]*extra);
         }
         if (!informed || j!=1 || !sample_end || c<256 || c>1024 ||
             (!sequence.empty() && sequence.at(p)!=sample_sequence)) {return base;}
@@ -223,28 +272,55 @@ struct llama_rolling_plan {
         ++r.credit_count;
     }
 
-    void append(resources & r,uint32_t p,uint32_t c,bool informed) {
+    bool emits_output(uint32_t p, uint32_t c) const {
+        return !b2_output_prefix.empty() && b2_output_prefix[p+c] != b2_output_prefix[p];
+    }
+
+    // A stock reservation at capacity requests a fence through the second
+    // oldest outstanding block. An earlier output fence can wake it first.
+    // retired counts blocks, whereas the live ring uses zero-based offsets.
+    double slot_room(resources & r, double at) const {
+        if (!grouped_release) return r.release[r.blocks % physical_slots];
+        for (size_t i=r.retired; i<r.blocks; ++i) {
+            const size_t slot=i%physical_slots;
+            if (r.emits[slot] && r.release[slot]<=at) r.retired=i+1;
+        }
+        if (r.blocks-r.retired<physical_slots) return 0.;
+        const size_t oldest=r.retired%physical_slots;
+        r.retired+=r.emits[oldest] ? 1 : 2;
+        return r.release[(r.retired-1)%physical_slots];
+    }
+
+    void append(resources & r,uint32_t p,uint32_t c,bool informed,const clocks * cached=nullptr) {
         if (!dispatch_calendar) {
             append_legacy(r,p,c,informed);
             return;
         }
         const size_t slot=r.blocks%physical_slots;
         // The real producer owns the first credit and slot before calling the planner.
-        r.prepare[slot]=r.reserved ? r.host : std::max({r.host,r.release[slot],queue_room(r)});
+        if (r.reserved) {
+            r.prepare[slot]=r.host;
+        } else {
+            const double credit=std::max(r.host,queue_room(r));
+            r.prepare[slot]=std::max(credit,slot_room(r,credit));
+        }
         r.reserved=false;
         release_credits(r,r.prepare[slot]);
         r.host=r.prepare[slot]+prepare_duration();
         book_dispatch(r,slot,r.host);
         r.rank0_start[slot]=std::max(r.free[0],r.submit[slot]);
-        r.free[0]=r.rank0_start[slot]+duration(0,p,c,informed);
-        r.free[1]=std::max(r.free[0]+boundary_ms[0],r.free[1])+duration(1,p,c,informed);
-        r.free[2]=std::max(r.free[1]+boundary_ms[1],r.free[2])+duration(2,p,c,informed);
+        auto service=[&](size_t j) {return cached ? (*cached)[j] : duration(j,p,c,informed);};
+        r.free[0]=r.rank0_start[slot]+service(0);
+        r.free[1]=std::max(r.free[0]+boundary_ms[0],r.free[1])+service(1);
+        r.free[2]=std::max(r.free[1]+boundary_ms[1],r.free[2])+service(2);
         r.release[slot]=r.free[2]+host_cost.ack;
+        r.emits[slot]=emits_output(p,c);
         ++r.blocks;
     }
 
     resources backlog(const ggml_rolling_snapshot & state,int64_t now) {
         resources r;
+        r.retired=std::min<size_t>(state.completed[2],committed.size());
         if (dispatch_calendar) {
             r.reserved=true;
             for (size_t j=0;j<3;++j) {
@@ -270,7 +346,7 @@ struct llama_rolling_plan {
                         const bool identified=j==0 && gpu.block==i+1;
                         if (identified && gpu.end>0 && gpu.end<=now) {
                             if (!retrained) continue;
-                            work=std::max(0.,rank0_tail-(now-gpu.end)/1000.);
+                            work=std::max(0.,observed_rank0_tail(b.size)-(now-gpu.end)/1000.);
                         } else if (identified && gpu.start>0 && gpu.start<=now) {
                             work=std::max(0.,work-(now-gpu.start)/1000.);
                         } else {
@@ -292,6 +368,7 @@ struct llama_rolling_plan {
                 upstream=r.free[j]+(j<2 ? boundary_ms[j] : 0.);
             }
             r.release[slot]=upstream;
+            r.emits[slot]=emits_output(b.prefix,b.size);
             if (dispatch_calendar && i+1>state.completed[2]) r.release[slot]+=host_cost.ack;
             ++r.blocks;
         }
@@ -337,7 +414,7 @@ struct llama_rolling_plan {
             if (obs.block!=k || !obs.start || !obs.end || obs.end>now || obs.end<=obs.start) continue;
             const auto & previous=committed[k-1];
             // Old M1 also folds Rank 0's serialized read into the service interval.
-            const double tail=retrained ? rank0_tail : 75.;
+            const double tail=retrained ? observed_rank0_tail(previous.size) : 75.;
             const double ratio=((obs.end-obs.start)/1000.+tail)/duration(0,previous.prefix,previous.size,false);
             value_feedback.gpu_scale=.8*value_feedback.gpu_scale+.2*std::clamp(ratio,.55,1.8);
             value_feedback.last_gpu=k;

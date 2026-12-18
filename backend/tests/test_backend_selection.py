@@ -34,7 +34,8 @@ async def test_myllama_launch_uses_frozen_defaults_and_matching_profile(
     root = tmp_path / "release"
     (root / "profiles").mkdir(parents=True)
     template = root / "profiles/default.profile"
-    template.write_text("rolling-v1 1024 8 16640 16384\ncalibration\n")
+    ubatch = 4096 if adapter_type is MyLlamaV5Adapter else 1024
+    template.write_text(f"rolling-v1 {ubatch} 8 16640 16384\ncalibration\n")
     (root / "profiles/mmq-tile-c.conf").write_text("fixture-tile-policy\n")
     settings = SimpleNamespace(
         runtime=SimpleNamespace(
@@ -94,16 +95,18 @@ async def test_myllama_launch_uses_frozen_defaults_and_matching_profile(
         "-np": str(parallel),
         "-c": str(context_size),
         "-b": str(context_size),
-        "-ub": "1024",
+        "-ub": str(ubatch),
         "-ctk": "q8_0",
         "--rpc-prefill-window": "8",
     }.items():
         assert argv[argv.index(flag) + 1] == value
     env = spawned["env"]
     if adapter_type is MyLlamaV5Adapter:
-        assert env["MYLLAMA_ROLL_H"] == "16"
+        assert env["MYLLAMA_ROLL_H"] == "4"
         assert env["MYLLAMA_UNIFIED_P"] == "6"
         assert env["HQPC_TIMING_MODE"] == "observed"
+        assert env["MYLLAMA_B2_MAXC"] == "4096"
+        assert env["PHASE5_RULE"] == "hq 4096 256 0.75 0 0 0 0 grid=19 exact=0"
         assert env["MYLLAMA_B2_COST"] == str(root / "profiles/m1-robust.cost")
         assert env["PHASE3_TILE_POLICY"] == "fixture-tile-policy"
         assert env["LD_PRELOAD"].split(":")[0].endswith("/mmq-policy-c.so")
@@ -118,7 +121,7 @@ async def test_myllama_launch_uses_frozen_defaults_and_matching_profile(
     profile = adapter.profile_path(instance["id"])
     assert (
         profile.read_text()
-        == f"rolling-v1 1024 8 {context_size} {context_size}\ncalibration\n"
+        == f"rolling-v1 {ubatch} 8 {context_size} {context_size}\ncalibration\n"
     )
     await adapter.cleanup_exited(instance)
     assert not profile.exists()
@@ -220,12 +223,13 @@ async def test_minicpm_v5_uses_flexible_configs_and_optional_calibration(
         release / "profiles/mmq-tile-c.conf",
         root / "results/selected.cost",
         root / "results/selected.cost.p8",
+        root / "results/selected.cost.m1long",
         *(release / "kernels" / name for name in adapter.kernels),
     ]
     for path in paths:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("fixture\n")
-    (root / "service.profile").write_text("rolling-v1 1024 8 8192 8192\nfixture\n")
+    (root / "service.profile").write_text("rolling-v1 4096 8 8192 8192\nfixture\n")
     path = tmp_path / "model.gguf"
     gguf(path, metadata={"general.architecture": MINICPM_ARCH})
     model = {"architecture": MINICPM_ARCH, "path": str(path)}
@@ -241,7 +245,7 @@ async def test_minicpm_v5_uses_flexible_configs_and_optional_calibration(
                 "ranks": ranks,
                 "split": "1,1,1",
                 "ctx": 8192,
-                "reserve": 1024,
+                "reserve": 4096,
                 "P": 6,
                 "Q": 2,
                 "kv": "q8_0",
@@ -286,13 +290,13 @@ async def test_minicpm_v5_uses_flexible_configs_and_optional_calibration(
     assert env["MYLLAMA_B2_COST"] == str(root / "results/selected.cost")
     assert env["MYLLAMA_RPC_MASK_STAGING_MIB"] == "4"
     assert "GGML_RPC_NO_SPLIT" not in env
-    assert profile.read_text().splitlines()[0] == "rolling-v1 1024 8 8192 8192"
+    assert profile.read_text().splitlines()[0] == "rolling-v1 4096 8 8192 8192"
 
     long_config = config.model_copy(update={"context_size": 231424, "parallel": 8})
     config128 = adapter.configure(long_config, model)
     assert config128.batch_size == 131072
     await adapter.start({**instance, "config": config128.model_dump()}, model)
-    assert profile.read_text().splitlines()[0] == "rolling-v1 1024 8 231424 131072"
+    assert profile.read_text().splitlines()[0] == "rolling-v1 4096 8 231424 131072"
     assert "--no-kv-unified" in spawned["argv"]
     for flag, value in {"-c": "231424", "-np": "8", "-b": "131072"}.items():
         assert spawned["argv"][spawned["argv"].index(flag) + 1] == value
@@ -304,7 +308,7 @@ async def test_minicpm_v5_uses_flexible_configs_and_optional_calibration(
     runtime_placement["rpc_endpoints"].reverse()
     runtime_placement["tensor_split"] = [1, 2, 3]
     await adapter.start({**instance, "config": flexible.model_dump()}, model)
-    assert profile.read_text().splitlines()[0] == "rolling-v1 1024 8 49152 49152"
+    assert profile.read_text().splitlines()[0] == "rolling-v1 4096 8 49152 49152"
     assert "MYLLAMA_B2_COST" not in spawned["env"]
     assert spawned["env"]["PHASE5_RULE"].startswith("fixed ")
     assert "--rpc-prefill-window" in spawned["argv"]

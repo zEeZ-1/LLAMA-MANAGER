@@ -88,7 +88,7 @@
     },
     {
       "name": "myllama_v5",
-      "date": "2026-12-08",
+      "date": "2026-12-18",
       "llama_cpp_commit": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
       "platform": {
         "arch": "aarch64",
@@ -100,8 +100,8 @@
       "github_release": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5",
       "runtime": {
         "filename": "myllama_v5-runtime.tar.gz",
-        "size_bytes": 65165558,
-        "sha256": "3b9e5676b6cbfdf63d0e7961847782ffb4a6421389cd196a551b92e91d6193bb",
+        "size_bytes": 65077011,
+        "sha256": "5963b4e9f85229a210f7ef4bab8625cd856c1a2a6de6ebad7d95be2ae609e04c",
         "url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5/myllama_v5-runtime.tar.gz",
         "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5/myllama_v5-runtime.tar.gz.sha256",
         "includes_model_weights": false
@@ -109,7 +109,7 @@
     },
     {
       "name": "myllama_v5_minicpm5",
-      "date": "2026-12-09",
+      "date": "2026-12-18",
       "llama_cpp_commit": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
       "platform": {
         "arch": "aarch64",
@@ -124,8 +124,8 @@
       "github_release": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5_minicpm5",
       "runtime": {
         "filename": "myllama_v5_minicpm5-runtime.tar.gz",
-        "size_bytes": 7427746,
-        "sha256": "9ea8db1530b0075330b09cd6391b4e680b890178a8be4ccc3b37a8a9c522887a",
+        "size_bytes": 7467117,
+        "sha256": "c94c6804e34c8ca3b73ffe892b831c380c524e5556b173b50fc05e9ba9ada92f",
         "url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5_minicpm5/myllama_v5_minicpm5-runtime.tar.gz",
         "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5_minicpm5/myllama_v5_minicpm5-runtime.tar.gz.sha256",
         "includes_model_weights": false

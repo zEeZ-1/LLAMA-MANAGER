@@ -20,6 +20,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
     max_batch = BATCH
     lookahead = 4
     slots = 7
+    ubatch = UBATCH
     kernels = KERNELS
     required_files = (
         "controller/libllama.so.1",
@@ -90,12 +91,11 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
             raise ValueError(f"{self.label} 总上下文须为 256 × 并行 slot 数的倍数")
         return self.runtime_defaults(config, min(self.max_batch, config.context_size))
 
-    @staticmethod
-    def runtime_defaults(config, batch_size):
+    def runtime_defaults(self, config, batch_size):
         return config.model_copy(
             update={
                 "batch_size": batch_size,
-                "ubatch_size": UBATCH,
+                "ubatch_size": self.ubatch,
                 "threads": 4,
                 "n_gpu_layers": 999,
                 "cache_type_k": "q8_0",
@@ -205,7 +205,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
         header, separator, calibration = template.partition("\n")
         if (
             header.split()
-            != ["rolling-v1", str(UBATCH), str(WINDOW), str(MAX_CONTEXT), str(BATCH)]
+            != ["rolling-v1", str(self.ubatch), str(WINDOW), str(MAX_CONTEXT), str(BATCH)]
             or not separator
         ):
             raise ValueError(f"{self.label} 默认 profile 与发布配置不匹配")
@@ -213,7 +213,7 @@ class MyLlamaV4Adapter(LlamaCppAdapter):
         profile.parent.mkdir(parents=True, exist_ok=True)
         try:
             profile.write_text(
-                f"rolling-v1 {UBATCH} {WINDOW} {cfg['context_size']} {cfg['batch_size']}\n{calibration}"
+                f"rolling-v1 {self.ubatch} {WINDOW} {cfg['context_size']} {cfg['batch_size']}\n{calibration}"
             )
             return await self.supervisor.spawn(
                 instance["id"],

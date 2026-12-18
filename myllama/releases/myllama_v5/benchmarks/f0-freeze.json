@@ -1,0 +1,50 @@
+{
+  "baseline": "F0",
+  "frozen_date": "2026-12-18",
+  "configuration": {
+    "H": 4,
+    "Q": 2,
+    "P": 6,
+    "W": 8,
+    "context": 16640,
+    "batch": 16384,
+    "ubatch": 4096,
+    "beam": 0,
+    "grid": 19,
+    "candidates": [
+      128,
+      192,
+      256,
+      320,
+      384,
+      448,
+      512,
+      640,
+      768,
+      896,
+      1024,
+      1280,
+      1536,
+      1792,
+      2048,
+      2560,
+      3072,
+      3584,
+      4096
+    ],
+    "reference": [
+      "Fixed1024"
+    ],
+    "time_model": "Observed / Phase 7 Robust M1",
+    "chunk_scheduler": "HQPC-H4-Exact-Fixed1024"
+  },
+  "rule": "hq 4096 256 0.75 0 0 0 0 grid=19 exact=0",
+  "reference_profile": "phase8-v1 fixed-min 0 1024",
+  "runtime_hashes": {
+    "libllama.so.1": "ae5fbd7623ff43c02762c50501fbdb2f18d4d2564f58479a436b54b15cf6e9fd",
+    "libggml-base.so.1": "1958a85a6412d420575529c23c51f437ddd77ded966b2878fbe3bbf815364c2a",
+    "tile-switch.so": "1d23734ff276bc8923e5203747938d6950c127ace4739d2845e01f551266e1fa"
+  },
+  "profile": "profiles/m1-robust.cost.p8",
+  "notes": "Frozen from sparse-e2e g19-h4-one; see profiling/v5-minicpm5/m1-long/wide128/sparse-e2e/TOTAL_REPORT.md for paired batch and service validation."
+}

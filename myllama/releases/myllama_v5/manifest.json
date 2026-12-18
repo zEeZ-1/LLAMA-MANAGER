@@ -1,18 +1,18 @@
 {
   "release": "myllama_v5",
-  "release_date": "2026-12-08",
+  "release_date": "2026-12-18",
   "platform": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2",
   "source_base": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab",
-  "controller_build": "Phase 8 H16-Min / Phase 9 semantic service overlay",
+  "controller_build": "F0 baseline: sparse 19-grid H4 exact / Fixed1024 reference suffix / Phase 9 semantic service overlay",
   "default": {
     "mode": "rolling",
-    "H": 16,
+    "H": 4,
     "Q": 2,
     "P": 6,
     "W": 8,
     "context": 16640,
     "batch": 16384,
-    "ubatch": 1024,
+    "ubatch": 4096,
     "spec_type": "none",
     "kv": "q8_0",
     "model_layers": [
@@ -21,11 +21,11 @@
       14
     ],
     "rpc_buffer_max_mib": 512,
-    "chunk_scheduler": "HQPC-H16-Min",
+    "chunk_scheduler": "HQPC-H4-Exact-Fixed1024",
     "rpc_mask_staging_mib": 4,
     "mmq_tile_policy": "profiles/mmq-tile-c.conf",
-    "beam": 8,
-    "grid": 64,
+    "beam": 0,
+    "grid": 19,
     "candidates": [
       128,
       192,
@@ -34,18 +34,21 @@
       384,
       448,
       512,
-      576,
       640,
-      704,
       768,
-      832,
       896,
-      960,
-      1024
+      1024,
+      1280,
+      1536,
+      1792,
+      2048,
+      2560,
+      3072,
+      3584,
+      4096
     ],
     "reference": [
-      "Max",
-      "DCPP"
+      "Fixed1024"
     ],
     "time_model": "Observed / Phase 7 Robust M1",
     "m2": false,
@@ -55,8 +58,8 @@
   "worker_lineage": "myllama_v4 bounded-mask worker and Tile C",
   "profile": "profiles/default.profile",
   "frozen_controller": {
-    "libllama.so.1": "dde93acff568b38785423f15b2a65a253482bd2b6e5fc73d5d3932aa1ee82c6d",
-    "libggml-base.so.1": "ecdf32ad225a8189a54578e5b0907d674bbfe28496b507770d333cc3c813f19c",
+    "libllama.so.1": "ae5fbd7623ff43c02762c50501fbdb2f18d4d2564f58479a436b54b15cf6e9fd",
+    "libggml-base.so.1": "1958a85a6412d420575529c23c51f437ddd77ded966b2878fbe3bbf815364c2a",
     "libllama-server-impl.so": "12fbafbe353173cf465d868fdf707cd932265c78cbf78601ff6ebfe8c6922be7"
   },
   "symlinks": {
@@ -77,14 +80,15 @@
     "bin/libmtmd.so": "libmtmd.so.1",
     "bin/libmtmd.so.1": "libmtmd.so.1.0.0"
   },
-  "revision": "hqpc-h16-min",
+  "revision": "hqpc-h4-fixed1024-f0",
   "predecessor": "myllama_v4",
   "bundled_features": [
     "unified rolling prefill",
     "bounded attention mask expansion",
     "ordinary dynamic prefill chunks",
     "shape and quantization MMQ policy C",
-    "Observed HQPC H16-Min",
+    "F0 baseline: sparse 19-grid H4 exact search",
+    "Fixed1024 reference suffix (phase8-v1 fixed-min 0 1024)",
     "Phase 9 native pure decode route",
     "semantic prefill/decode batch roles"
   ],
@@ -96,5 +100,21 @@
     "profiles/mmq-tile-c.conf": "8d03e7d4aa4ca4248881439f02aba5d52588629977a8349cf10aa7e60bea6497"
   },
   "cost_profile": "profiles/m1-robust.cost",
-  "planner_profile": "profiles/m1-robust.cost.p8"
+  "planner_profile": "profiles/m1-robust.cost.p8",
+  "f0_baseline": {
+    "name": "F0",
+    "grid": 19,
+    "exact_search_depth": 4,
+    "beam": 0,
+    "reference": [
+      "Fixed1024"
+    ],
+    "reference_profile": "profiles/m1-robust.cost.p8",
+    "reserve": 4096,
+    "q": 2,
+    "p": 6,
+    "window": 8,
+    "source_snapshot": "source/f0/",
+    "freeze_record": "benchmarks/f0-freeze.json"
+  }
 }

@@ -27,7 +27,7 @@ AscNet 界面版本为 v4，API 和前端包版本为 0.4.0。后端版本 `myll
 
 在创建表单中选择 myllama v5 后，选用 Qwen3.5 MoE 文本模型。设备仍按首端 RPC、本机 CUDA0、末端 RPC 排列。现有 slot、上下文和分片权重表单同样适用。总上下文范围是 1024 至 33024，须按 `256 × slot 数` 对齐。推荐接口按 v5 的容量上限估算，所选模型和节点仍决定实际可用容量。
 
-适配器优先加载三份冻结主控库，包括 v5 的 `libllama-server-impl.so`，并使用运行包的 H16-Min 调度、P6 / Q2 / W8、成本模型及 Tile C 配置。纯解码和混合批次的路由由 v5 自身决定。实例 profile 随上下文调整，逻辑 batch 上限为 32768，ubatch 按发布包固定为 1024。远端仍按 AscNet 的已有流程管理，启用 v5 的有界掩码优化需要 worker 声明相应 RPC 能力。
+适配器优先加载三份冻结主控库，包括 v5 的 `libllama-server-impl.so`，并使用运行包的 F0 基线调度（稀疏 19 档候选、H4 全枚举、Fixed1024 参考后缀）、P6 / Q2 / W8、成本模型及 Tile C 配置。纯解码和混合批次的路由由 v5 自身决定。实例 profile 随上下文调整，逻辑 batch 上限为 32768，ubatch 按发布包固定为 4096。远端仍按 AscNet 的已有流程管理，启用 v5 的有界掩码优化需要 worker 声明相应 RPC 能力。
 
 ### MiniCPM5-15B-A2.5B
 

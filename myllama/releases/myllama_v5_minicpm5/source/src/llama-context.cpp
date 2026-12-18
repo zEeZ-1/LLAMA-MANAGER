@@ -2369,14 +2369,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         if (trace_p7) clock_gettime(CLOCK_THREAD_CPUTIME_ID,&start_cpu);
         const auto a=ggml_time_us();
         roll.water=dq_target(stream.get(),roll.water);
-        if (roll.observed_calendar && hqpc_observe && !replay_c) {
+        if ((roll.observed_calendar || (phase5.mode=="dcpp" && phase5.gpu_feedback)) &&
+                hqpc_observe && !replay_c) {
             if (auto q=hqpc_observe(stream.get(),&roll_state,roll.observed_gpu.data(),roll.physical_slots)) {
                 roll.water=q;
             }
         }
         unsigned c=replay_c;
         if (!c && multi_ref.enabled) {
-            multi_ref.predictor.observe(stream.get(),roll);
+            if (multi_ref.reference != phase8::suffix::fixed_min) {
+                multi_ref.predictor.observe(stream.get(),roll);
+            }
             // The predictor is read-only after taking this real observation.
             const auto tau=ggml_time_us();
             const auto calendar=roll.backlog(roll_state,tau);
@@ -2384,7 +2387,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 (std::getenv("GGML_PIPELINE_TRACE") && !std::getenv("P7_TRACE"))) {
                 phase8::trace_state(roll,roll_state,multi_ref.predictor,tau,p);
             }
-            phase8::planner dp(roll,multi_ref.predictor,cparams.n_ctx,multi_ref.reference,multi_ref.beam);
+            phase8::planner dp(roll,multi_ref.predictor,cparams.n_ctx,multi_ref.reference,multi_ref.beam,true,multi_ref.widths);
             const auto choice=dp.search(p,calendar,roll.horizon);
             c=choice.best.cuts[0];
             const auto b=ggml_time_us();
@@ -2488,6 +2491,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 return -1;
             }
             multi_ref.load(std::getenv("MYLLAMA_B2_COST"));
+            multi_ref.predictor.gpu_feedback=phase5.gpu_feedback;
+            const char * reclaim=getenv("PHASE4_RECLAIM");
+            roll.grouped_release=phase5.model_stock_release && roll.observed_calendar &&
+                !batch_prepare && (!reclaim || !strcmp(reclaim,"stock") || !strcmp(reclaim,"full2"));
             if (multi_ref.enabled && (!roll.observed_calendar || !roll.retrained || roll.water!=2 ||
                 (roll.horizon>4 && !multi_ref.beam) || roll.value_cfg.enabled || roll.control || roll.sample)) {
                 LLAMA_LOG_ERROR("%s: Phase 8 profile requires frozen Observed DP, Q2 and bounded deep search\n",__func__);

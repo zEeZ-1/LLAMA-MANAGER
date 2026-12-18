@@ -26,6 +26,7 @@ MINICPM_LIBS = (
 )
 MINICPM_PROFILE = "service.profile"
 MINICPM_COST = "results/selected.cost"
+V5_UBATCH = 4096
 
 
 class MyLlamaV5Adapter(MyLlamaV4Adapter):
@@ -33,8 +34,9 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
     text_architectures = MyLlamaV4Adapter.text_architectures | {MINICPM_ARCH}
     max_context = V5_MAX_CONTEXT
     max_batch = 32768
-    lookahead = 16
+    lookahead = 4
     slots = 6
+    ubatch = V5_UBATCH
     kernels = ("mmq-policy-c.so", *KERNELS)
     required_files = (
         *MyLlamaV4Adapter.required_files,
@@ -70,9 +72,9 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
         env = {key: value for key, value in env.items() if not key.startswith(prefixes)}
         env.update(
             MYLLAMA_B2_COST=str(self.root / "profiles/m1-robust.cost"),
-            MYLLAMA_B2_MAXC="1024",
+            MYLLAMA_B2_MAXC="4096",
             HQPC_TIMING_MODE="observed",
-            PHASE5_RULE="hq 1024 256 0.75 0 0 0 0",
+            PHASE5_RULE="hq 4096 256 0.75 0 0 0 0 grid=19 exact=0",
             DQ_MODE="fixed",
             PHASE4_RECLAIM="stock",
             PHASE3_TILE_POLICY=(self.root / "profiles/mmq-tile-c.conf")
@@ -156,6 +158,7 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
                 self.root / "profiles/mmq-tile-c.conf",
                 cost,
                 cost.with_suffix(".cost.p8"),
+                Path(str(cost) + ".m1long"),
                 *(self.root / "kernels" / name for name in self.kernels),
             )
             for path in paths:
@@ -193,12 +196,12 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
             except OSError:
                 header, calibration = "", ""
             if (
-                header.split()[:3] == ["rolling-v1", str(UBATCH), str(WINDOW)]
+                header.split()[:3] == ["rolling-v1", str(self.ubatch), str(WINDOW)]
                 and calibration
             ):
                 profile.parent.mkdir(parents=True, exist_ok=True)
                 profile.write_text(
-                    f"rolling-v1 {UBATCH} {WINDOW} {config['context_size']} {config['batch_size']}\n"
+                    f"rolling-v1 {self.ubatch} {WINDOW} {config['context_size']} {config['batch_size']}\n"
                     + calibration
                 )
                 if cost := self.minicpm_cost(root, model, placement):

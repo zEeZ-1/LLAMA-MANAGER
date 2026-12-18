@@ -1,0 +1,33 @@
+{
+  "model_sha256": "658e7b698a9ad0a7bd061b9a676a48c5c6acc0cf8bb98e327d6b3c8b306cf523",
+  "model_size": 9115883936,
+  "model_inode": 3551400,
+  "model_device": 66305,
+  "model_mtime": 1796739861599744000,
+  "ranks": [
+    "192.168.50.12",
+    "192.168.50.13",
+    "192.168.50.11"
+  ],
+  "split": "1,1,1",
+  "ctx": 8192,
+  "reserve": 4096,
+  "P": 6,
+  "Q": 2,
+  "kv": "q8_0",
+  "files": {
+    "libllama.so.1": "ae5fbd7623ff43c02762c50501fbdb2f18d4d2564f58479a436b54b15cf6e9fd",
+    "libggml-base.so.1": "1958a85a6412d420575529c23c51f437ddd77ded966b2878fbe3bbf815364c2a",
+    "libllama-server-impl.so": "12fbafbe353173cf465d868fdf707cd932265c78cbf78601ff6ebfe8c6922be7",
+    "libggml-cuda.so.1": "8f46820c0aa2122127275402900d1f1c74cd98bb6b6286b950495d334862a86c",
+    "mmq-tile-c.conf": "8d03e7d4aa4ca4248881439f02aba5d52588629977a8349cf10aa7e60bea6497",
+    "selected.cost": "aab1c25d964231d5c6d94fc53f5fed647e2556482e8deb3b8b4d850e0343ea5a",
+    "selected.cost.p8": "eb4c7fe8a5e9f94a055b4d6817339d2b57a4d3c38b4ba56caf3f296e7c13421a",
+    "mmq-policy-c.so": "ca79f77b7c5b43fad4d011e7a86e1ef6846e7a67a6b7ec77693c3ae6cfc36a2e",
+    "moe-mmq-tiles.so": "9321cd6f32c76e3d11721590ac207a7a0a23048c6db7b275c1279ea55fedab41",
+    "overlay-hybrid.so": "16984ebc5f823b976a0b230287aedacf1d10c4d73935c7bfa946c5af94921cb0",
+    "l2-hint.so": "2e347e5f00ecc9d7f4fb42ba6621e4a2dff6eadad0f646e39842c58e0d55165b",
+    "mmq-fused.so": "937ec9e4798905c7d9ae45778fedcc87b08ad7dc9ae109952f23ccd911de89ab",
+    "selected.cost.m1long": "50298d3fb45d454c3a272f872377fc668e21e14b66b6007c02a610b9ab8d730e"
+  }
+}

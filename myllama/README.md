@@ -12,7 +12,7 @@
 | [myllama_v2](releases/myllama_v2/README.md) | 在 v1 基础上增加 35B IQ3_M + MTP 预设及算子、预取、专家并行等实验归档 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v2) |
 | [myllama_v3](releases/myllama_v3/README.md) | Qwen3.5-35B-A3B-IQ3_M，默认关闭 MTP、五块流水预填充，可选内置 MTP；引擎补丁与定制 CUDA 算子 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v3) |
 | [myllama_v4](releases/myllama_v4/README.md) | 冻结主控库、统一整窗 / 滚动 prefill 执行器、Ready Queue 与图槽回收；兼容 v3 worker | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v4) |
-| [myllama_v5](releases/myllama_v5/README.md) | H16-Min 预填充、按请求阶段选择执行路径、有界 RPC 掩码与 Tile C | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5) |
+| [myllama_v5](releases/myllama_v5/README.md) | F0 基线（稀疏 19 档 H4 全枚举、Fixed1024 参考后缀）、按请求阶段选择执行路径、有界 RPC 掩码与 Tile C | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5) |
 | [myllama v5 MiniCPM5](releases/myllama_v5_minicpm5/README.md) | MiniCPM5 主控扩展，支持 GGUF 加载与因果 KV 滚动执行，依赖 myllama v5 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5_minicpm5) |
 
 基础运行包的底座提交均为 `9214bdb554544c35e4a9e2c2e8b75d8cfee330ab`；准确的完整提交、配置及历史测试数据见各版本 `manifest.json`。运行平台为 **Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2**（v1、v2 另标注 L4T R39.2.1），不作为其他 CPU / CUDA / JetPack 平台的通用发布包。
@@ -69,7 +69,7 @@ MiniCPM5 使用 v5 基础包和 [MiniCPM5 扩展包](releases/myllama_v5_minicpm
 
 v1 至 v4 将版本名替换为相应版本。尚未提供权重时，可运行 `sha256sum -c --ignore-missing SHA256SUMS` 验证已有运行时文件；补齐模型后再执行完整校验。
 
-v3 至 v5 用 `MYLLAMA_MODEL` 指定 GGUF 的完整路径。v5 默认使用 H16-Min 调度，AscInferNet 适配方式见 [开发说明](../docs/development_v4.md#myllama-v5-适配)。v4 默认使用统一滚动执行器，`--mode window` 切换整窗模式；profile 与 H / Q / P 的含义见 [架构说明](V4_ARCHITECTURE.md)。v3 的 MTP、默认流水及端口说明见版本 README。v2 可用 `MYLLAMA_MODEL_DIR` 指定已有模型目录，或把匹配权重放到包内 `models/`。v1 通过包内 `models/` 读取权重。启动、RPC 地址、端口和实验开关遵循各版本原说明；首次部署应显式设置适合目标环境的 RPC 地址。历史构建脚本保留原源码路径和依赖要求，并不等同于开箱即用的全量上游源码树。
+v3 至 v5 用 `MYLLAMA_MODEL` 指定 GGUF 的完整路径。v5 默认使用 F0 基线调度（HQPC 稀疏 19 档 H4 全枚举、Fixed1024），AscInferNet 适配方式见 [开发说明](../docs/development_v4.md#myllama-v5-适配)。v4 默认使用统一滚动执行器，`--mode window` 切换整窗模式；profile 与 H / Q / P 的含义见 [架构说明](V4_ARCHITECTURE.md)。v3 的 MTP、默认流水及端口说明见版本 README。v2 可用 `MYLLAMA_MODEL_DIR` 指定已有模型目录，或把匹配权重放到包内 `models/`。v1 通过包内 `models/` 读取权重。启动、RPC 地址、端口和实验开关遵循各版本原说明；首次部署应显式设置适合目标环境的 RPC 地址。历史构建脚本保留原源码路径和依赖要求，并不等同于开箱即用的全量上游源码树。
 
 ## 后续发布
 
