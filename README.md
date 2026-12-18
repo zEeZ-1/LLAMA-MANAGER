@@ -14,7 +14,7 @@ AscInferNet 支持选择 llama.cpp、myllama v4 或 myllama v5，并提供按节
 
 ## 自主优化推理后端
 
-[`myllama/`](myllama/README.md) 保存并发布自主优化的 llama.cpp 后端，目前包含 `myllama_v1` 至 `myllama_v5` 的源码、脚本、实验记录和校验清单。原生运行包通过对应 GitHub Release 附件下载，模型权重单独提供。MiniCPM5 使用 [myllama v5 MiniCPM5 扩展](myllama/releases/myllama_v5_minicpm5/README.md)。
+[`myllama/`](myllama/README.md) 保存并发布自主优化的 llama.cpp 后端，目前包含 `myllama_v1` 至 `myllama_v5` 的源码、脚本、实验记录和校验清单。原生运行包通过对应 GitHub Release 附件下载，模型权重单独提供。MiniCPM5 扩展与标定已包含在 myllama v5 主运行包中。
 
 ## 快速开始
 

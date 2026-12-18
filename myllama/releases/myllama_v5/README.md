@@ -54,3 +54,18 @@ sha256sum -c SHA256SUMS
 - [F0 冻结记录](benchmarks/f0-freeze.json)
 - [主控源码与补丁](source/hqpc/)
 - [F0 源码快照](source/f0/)
+
+
+## 内置 MiniCPM5 扩展
+
+本运行包同时内置 `minicpm5_moe` 扩展，无需单独安装 `myllama_v5_minicpm5` 包：
+
+- 控制器扩展库在 `build/`（`libllama.so.1`、`libggml-base.so.1`、`libllama-server-impl.so`），与 `controller/` 的 F0 基线一致；
+- 滚动配置模板：`service.profile`（`rolling-v1 4096 8 8192 8192`，校准行 99.13…）；
+- 标定：`results/selected.cost`、`selected.cost.p8`（`phase8-v1 fixed-min 0 1024`）、`selected.cost.m1long`、`validated-m1.json`；
+- 源码：`source/minicpm5-moe.cpp`、`source/src/`、`source/upstream-minicpm5.diff`、`source/rolling-kv.patch`；
+- 冻结记录：`benchmarks/minicpm5-f0-freeze.json`。
+
+AscInferNet 默认直接使用 `myllama_v5_root` 下的扩展目录；旧的 `runtime.myllama_v5_minicpm_root` 配置仍可作为兼容覆盖项使用。
+
+模型权重仍需另行放入单独目录；`results/validated-m1.json` 仅在模型、节点布局和文件指纹匹配时启用预测调度。

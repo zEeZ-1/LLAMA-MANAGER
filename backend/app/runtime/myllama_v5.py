@@ -51,6 +51,13 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
         return self.settings.runtime.myllama_v5_root
 
     @property
+    def minicpm_root(self):
+        # The MiniCPM5 extension is merged into myllama_v5; the legacy
+        # override remains accepted for existing deployments.
+        override = getattr(self.settings.runtime, "myllama_v5_minicpm_root", None)
+        return override or self.root
+
+    @property
     def cuda_lib_dir(self):
         return self.settings.runtime.myllama_v5_cuda_lib_dir
 
@@ -85,11 +92,11 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
         return env
 
     def minicpm_availability(self):
-        root = self.settings.runtime.myllama_v5_minicpm_root
-        if root is None:
-            return "请配置 runtime.myllama_v5_minicpm_root 以启用 MiniCPM5"
-        if not all((root / "build" / name).is_file() for name in MINICPM_LIBS):
-            return "MiniCPM5 专用 v5 主控库缺失"
+        root = self.minicpm_root
+        if root is None or not all((root / "build" / name).is_file() for name in MINICPM_LIBS):
+            return "MiniCPM5 扩展运行库缺失（请使用包含 MiniCPM5 扩展的 myllama v5 运行包）"
+        if not (root / MINICPM_PROFILE).is_file():
+            return "MiniCPM5 扩展滚动配置缺失"
         return None
 
     def model_support(self):
@@ -173,7 +180,7 @@ class MyLlamaV5Adapter(MyLlamaV4Adapter):
         return cost
 
     def minicpm_environment(self, instance, model, profile):
-        root = self.settings.runtime.myllama_v5_minicpm_root
+        root = self.minicpm_root
         placement = instance["runtime"].get("placement") or {}
         config = instance["config"]
         prefixes = ("PHASE", "MYLLAMA_", "GGML_", "MOE_MMQ_", "HQPC_")

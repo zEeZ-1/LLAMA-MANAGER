@@ -199,7 +199,7 @@ async def test_minicpm_v5_uses_flexible_configs_and_optional_calibration(
     cfg, tmp_path, monkeypatch
 ):
     cfg.runtime.myllama_v5_root = tmp_path / "release"
-    cfg.runtime.myllama_v5_minicpm_root = tmp_path / "minicpm"
+    cfg.runtime.myllama_v5_minicpm_root = None
     spawned = {}
 
     async def spawn(instance_id, argv, env):
@@ -215,7 +215,7 @@ async def test_minicpm_v5_uses_flexible_configs_and_optional_calibration(
     monkeypatch.setenv("MYLLAMA_RPC_MASK_STAGING_MIB", "9")
     monkeypatch.setenv("GGML_RPC_NO_SPLIT", "1")
     release = adapter.root
-    root = cfg.runtime.myllama_v5_minicpm_root
+    root = release
     assert adapter.model_support()[MINICPM_ARCH]["reason"]
     paths = [
         *(root / "build" / name for name in MINICPM_LIBS),
@@ -346,4 +346,4 @@ def test_minicpm_is_recognized_as_text(client, cfg):
         for backend in client.get("/api/v1/backends").json()["backends"]
         if backend["id"] == "myllama_v5"
     )
-    assert "myllama_v5_minicpm_root" in v5["model_support"][MINICPM_ARCH]["reason"]
+    assert "MiniCPM5 扩展运行库缺失" in v5["model_support"][MINICPM_ARCH]["reason"]

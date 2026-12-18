@@ -90,7 +90,8 @@
     "F0 baseline: sparse 19-grid H4 exact search",
     "Fixed1024 reference suffix (phase8-v1 fixed-min 0 1024)",
     "Phase 9 native pure decode route",
-    "semantic prefill/decode batch roles"
+    "semantic prefill/decode batch roles",
+    "MiniCPM5-15B-A2.5B extension: minicpm5_moe loader, causal-KV rolling prefill and calibrated M1"
   ],
   "phase3_artifacts": {
     "bin/libggml-rpc.so.1.0.0": "ce37feb4c4af5cb6ec4a2a5f7d68d7016b2941ae9f619646b5ef19a4fd9af8ff",
@@ -116,5 +117,34 @@
     "window": 8,
     "source_snapshot": "source/f0/",
     "freeze_record": "benchmarks/f0-freeze.json"
+  },
+  "extensions": {
+    "minicpm5_moe": {
+      "release_date": "2026-12-18",
+      "controller_libraries": [
+        "build/libllama.so.1",
+        "build/libggml-base.so.1",
+        "build/libllama-server-impl.so"
+      ],
+      "rolling_profile": "service.profile",
+      "calibration_profile": "results/selected.cost",
+      "calibration_bundle": [
+        "results/selected.cost",
+        "results/selected.cost.p8",
+        "results/selected.cost.m1long",
+        "results/validated-m1.json"
+      ],
+      "source": {
+        "model": "source/minicpm5-moe.cpp",
+        "upstream_patch": "source/upstream-minicpm5.diff",
+        "rolling_patch": "source/rolling-kv.patch",
+        "controller_source": "source/src/"
+      },
+      "frozen_controller": {
+        "libllama.so.1": "ae5fbd7623ff43c02762c50501fbdb2f18d4d2564f58479a436b54b15cf6e9fd",
+        "libggml-base.so.1": "1958a85a6412d420575529c23c51f437ddd77ded966b2878fbe3bbf815364c2a",
+        "libllama-server-impl.so": "12fbafbe353173cf465d868fdf707cd932265c78cbf78601ff6ebfe8c6922be7"
+      }
+    }
   }
 }

@@ -31,7 +31,7 @@ AscNet 界面版本为 v4，API 和前端包版本为 0.4.0。后端版本 `myll
 
 ### MiniCPM5-15B-A2.5B
 
-AscNet 将 `minicpm5_moe` 识别为文本模型。将 GGUF 放入独立模型目录，并将 `runtime.myllama_v5_minicpm_root` 指向包含 `build/` 主控库的 MiniCPM5 v5 构建目录。
+AscNet 将 `minicpm5_moe` 识别为文本模型。MiniCPM5 的扩展主控库（`build/`）、`service.profile`、`results/` M1 标定与源码已合并进 `myllama_v5` 主运行包，无需单独安装扩展；将 GGUF 放入独立模型目录后即可直接选择 myllama v5。旧配置项 `runtime.myllama_v5_minicpm_root` 仅作为兼容覆盖保留。
 
 创建实例时可以选择单机或多机 RPC，填写总上下文、并行 slot 数、设备顺序和分片权重，并根据当前节点内存推荐参数。总上下文按 `256 × slot 数` 对齐。KV 缓存沿用 Q8_0，逻辑 batch 随上下文增大，最高为 131,072。128K 批量输入实验使用了 231,424 总上下文和 8 个 slot，每 slot 的 KV 容量为 28,928 token。
 
