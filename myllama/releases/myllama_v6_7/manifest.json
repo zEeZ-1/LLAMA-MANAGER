@@ -1,0 +1,32 @@
+{
+  "version": "6.7",
+  "revision": "multistream-causal",
+  "policy": "v67_request_local",
+  "source": "v6.7-unified",
+  "tables": {
+    "wide4k.json": "c32085f7dba68bd6839cdf703830bec200e6369e62a10641e3d347cd6ea3fc8a",
+    "minicpm5-p4-q2-u2048.json": "8700514e9afdcffb33718aba0607a66c120aaba6881fd896cc140df47ea2436b",
+    "probe8k-p2.json": "e8de71b002dfcf021ad5dcf4809c431e35ed86361eb66f5f34a63e923ef86869"
+  },
+  "default_nominal": 2048,
+  "optional_nominal": 4096,
+  "stress_only": 8192,
+  "split": [
+    10,
+    10,
+    8
+  ],
+  "P": 4,
+  "Q": 2,
+  "kv": "multi",
+  "mask": "mini_causal_limit for >=8 contiguous rows",
+  "merge_across_requests": false,
+  "tail": "0 < 2*remainder < width",
+  "tests": [
+    "plan",
+    "wide_plan",
+    "traced_3rank",
+    "same_cut_prefill_and_two_decode_steps"
+  ],
+  "calibration_runs": 14
+}

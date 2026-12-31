@@ -13,6 +13,8 @@
 | [myllama_v3](releases/myllama_v3/README.md) | Qwen3.5-35B-A3B-IQ3_M，默认关闭 MTP、五块流水预填充，可选内置 MTP；引擎补丁与定制 CUDA 算子 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v3) |
 | [myllama_v4](releases/myllama_v4/README.md) | 冻结主控库、统一整窗 / 滚动 prefill 执行器、Ready Queue 与图槽回收；兼容 v3 worker | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v4) |
 | [myllama_v5](releases/myllama_v5/README.md) | F0 基线（稀疏 19 档 H4 全枚举、Fixed1024 参考后缀）、按请求阶段选择执行路径、有界 RPC 掩码与 Tile C | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5) |
+| [myllama v5.1](releases/myllama_v5_1/README.md) | 修正 F0 主控准备耗时的异常样本影响，内置 MiniCPM5 扩展 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5_1) |
+| [myllama v6.7](releases/myllama_v6_7/README.md) | MiniCPM5 多流 KV 与紧凑因果掩码预发布，依赖已有三机实验环境 | [运行包与 SHA256](https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v6_7) |
 
 基础运行包的底座提交均为 `9214bdb554544c35e4a9e2c2e8b75d8cfee330ab`；准确的完整提交、配置及历史测试数据见各版本 `manifest.json`。运行平台为 **Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2**（v1、v2 另标注 L4T R39.2.1），不作为其他 CPU / CUDA / JetPack 平台的通用发布包。
 
@@ -35,6 +37,8 @@ myllama/
     ├── myllama_v3/
     ├── myllama_v4/
     ├── myllama_v5/
+    ├── myllama_v5_1/
+    ├── myllama_v6_7/
     ├── myllama_v1-runtime.tar.gz          # 本机 / Release 附件，Git 忽略
     ├── myllama_v1-runtime.tar.gz.sha256
     ├── myllama_v2-runtime.tar.gz          # 本机 / Release 附件，Git 忽略
@@ -53,7 +57,7 @@ Git 跟踪源码、启动 / 构建脚本、实验与测速记录、许可证、m
 
 ## 取得运行包
 
-从项目根目录执行，以最新 v5 为例：
+从项目根目录执行，以 v5 基础包为例：
 
 ```bash
 gh release download myllama_v5 --repo zEeZ-1/LLAMA-MANAGER \

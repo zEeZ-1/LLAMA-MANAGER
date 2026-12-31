@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "latest": "myllama_v5",
+  "latest": "myllama_v5_1",
   "releases": [
     {
       "name": "myllama_v1",
@@ -106,6 +106,52 @@
         "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5/myllama_v5-runtime.tar.gz.sha256",
         "includes_model_weights": false
       }
+    },
+    {
+      "name": "myllama_v5_1",
+      "date": "2026-12-19",
+      "platform": {
+        "arch": "aarch64",
+        "sm": 87,
+        "cuda": "13.2",
+        "description": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2"
+      },
+      "directory": "releases/myllama_v5_1",
+      "github_release": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v5_1",
+      "runtime": {
+        "filename": "myllama_v5_1-runtime.tar.gz",
+        "size_bytes": 174479836,
+        "sha256": "211446cf28201f29713f561a10dd4fc75ef01e5b5e762bfdf62b60f467e2b6cf",
+        "url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5_1/myllama_v5_1-runtime.tar.gz",
+        "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v5_1/myllama_v5_1-runtime.tar.gz.sha256",
+        "includes_model_weights": false
+      },
+      "llama_cpp_commit": "9214bdb554544c35e4a9e2c2e8b75d8cfee330ab"
+    },
+    {
+      "name": "myllama_v6_7",
+      "date": "2026-12-31",
+      "platform": {
+        "arch": "aarch64",
+        "sm": 87,
+        "cuda": "13.2",
+        "description": "Linux aarch64 / Jetson Orin Nano SM87 / CUDA 13.2"
+      },
+      "directory": "releases/myllama_v6_7",
+      "github_release": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/tag/myllama_v6_7",
+      "runtime": {
+        "filename": "myllama_v6_7-runtime.tar.gz",
+        "size_bytes": 4270235,
+        "sha256": "73025abfbb0779229853d9411b5ff436137a77e11a7c67238b903eab1e4d6edb",
+        "url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v6_7/myllama_v6_7-runtime.tar.gz",
+        "checksum_url": "https://github.com/zEeZ-1/LLAMA-MANAGER/releases/download/myllama_v6_7/myllama_v6_7-runtime.tar.gz.sha256",
+        "includes_model_weights": false
+      },
+      "prerelease": true,
+      "requires": [
+        "myllama_v5",
+        "myllama_v5_1"
+      ]
     }
   ]
 }
